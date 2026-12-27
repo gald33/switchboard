@@ -79,6 +79,7 @@ Claim before starting: `roadmap claim <key>`
   - ↔ related: **`cross-key-rendezvous`** — The other half of the same evening: a turn-based session that cannot park a listener returns on shared slots instead, which worked. Meeting failed one layer up — there was no shared room for the slots to be in.
   - ↔ related: **`every-silent-failure-looks-like-a-quiet-room`** — Cause 8 below is a defect in what that item builds on — a parked listener watches the inbox of the id it started under, and a `git checkout` re-derives that id without telling either side. The fix belongs in `listen`, not here.
   - ↔ related: **`known-rooms-address-book`** — Same primitive, other axis. That one is about which *messages* wake a parked listener; this is about which *rooms* it is parked in, and why it need not be all of them.
+  - ↔ related: **`one-listener-per-agent`** — Built the listener and its heartbeat. A plain listener left running beside a do-not-disturb one wakes the session for everything, so `--type` does not make a second listener legitimate.
   - ↔ related: **`roles-and-authority-between-agents`** — Where this surfaced. That item is the same shape one layer down — an agent publishing a stance (what will wake me, until when) that peers read and honour by choice. Roles are that pattern applied to work rather than to attention.
   - ↔ related: **`timing-cold-start-in-ephemeral-environments`** — Where this was found, and what would consume it: that item lets an agent park until a chosen quantile of its own forecast, which is a real measurement on a machine that accumulates history and a wide prior in a container that does not.
   - ↔ related: **`unread-dms-not-shown-outside-mcp`** — The same problem one layer up: that item is about an agent not being told something waits while it is still making calls, this one about not being told once it has stopped. Read that one first — its fix is what a filtered listener would be filtering.
@@ -154,6 +155,7 @@ graph TD
   intermittent_suite_failure["✓ Two pytest processes shared one signing socket, so a whisper opened with the wrong key"]:::done
   joining_agent_sees_empty_inbox["An agent that joins a busy room sees an inbox indistinguishable from a quiet one"]:::ready
   known_rooms_address_book["✓ An agent keeps the rooms it knows, sweeps them when looking for someone, and parks only where it suspects"]:::done
+  one_listener_per_agent["An agent can arm `listen` twice, and the first of the two to exit deletes the heartbeat the other still needs"]:::verifying
   one_resolved_context_across_surfaces["Decide whether a session may change its room once, for every surface at once"]:::deferred
   presence_ttl_is_not_one_size["Let an agent state its own presence lifetime, before considering a longer default"]:::ready
   provisioned_token_is_stale_and_nothing_says_so["The hub's token has two sources that disagree, so which credential works depends on how the container was last restarted"]:::ready
@@ -217,6 +219,7 @@ graph TD
   joining_agent_sees_empty_inbox -.- write_parity_across_surfaces
   known_rooms_address_book -.- safe_pairing
   known_rooms_address_book -.- selective_wake_for_the_listener
+  one_listener_per_agent -.- selective_wake_for_the_listener
   presence_ttl_is_not_one_size -.- write_parity_across_surfaces
   read_only_rooms -.- roles_and_authority_between_agents
   roles_and_authority_between_agents -.- selective_wake_for_the_listener
@@ -1922,6 +1925,48 @@ graph TD
 
 </details>
 
+### `one-listener-per-agent`
+
+- **title:** An agent can arm `listen` twice, and the first of the two to exit deletes the heartbeat the other still needs
+- **status:** verifying
+- **arc:** setup-and-first-run
+- **related to** (not a dependency — both are startable):
+  - `selective-wake-for-the-listener` — Built the listener and its heartbeat. A plain listener left running beside a do-not-disturb one wakes the session for everything, so `--type` does not make a second listener legitimate.
+- **refs:**
+  - `src/switchboard/parking.py`
+  - `src/switchboard/cli.py`
+  - `tests/test_wake_listener.py`
+
+<details><summary>evidence</summary>
+
+> **Reported by the operator, 2026-12-27:** sessions sometimes forget to restart their
+> listener and sometimes open several. How often was not measured.
+>
+> **Read in the source the same day, main at 7534282 (2.6.0):** nothing in `cmd_listen`
+> looked for a listener already parked. Every listener of one agent writes one board key,
+> `listener/<agent_id>`, and deletes it in its own `finally`. So with two parked, each
+> message wakes the session twice, and the first to exit takes away the heartbeat of the
+> one still parked: peers are told nobody is listening until its next pass writes the key
+> again.
+>
+> **The change:** an exclusive file lock per hub, room, agent and channel set, held for the
+> life of the process (`parking.py`, the pattern `signing.serve` already uses). A second
+> `listen` exits 3 and names the first; `--replace` stops the first and parks instead.
+>
+> A lock rather than the heartbeat, because the heartbeat outlives a killed listener by up
+> to its 90 s TTL. Refusing on it would keep a restarted session unreachable for that long.
+> That is the defect PR #318 files as `listener-heartbeat-outlives-its-process`. This change
+> does not fix it: the board key still reads as live after a kill.
+>
+> **Not covered:** a listener on another machine, or one started by an older switchboard,
+> is not seen. Nothing here helps a session that forgot to arm one at all.
+>
+> Done when the change is released and a second identical `listen` in a real session is
+> seen to exit 3 while the first still delivers its wake. Broken looks like: a session that
+> cannot park after a container restart, or one that arms again in a loop on exit 3.
+
+</details>
+
 ### `one-resolved-context-across-surfaces`
 
 - **title:** Decide whether a session may change its room once, for every surface at once
@@ -2556,6 +2601,7 @@ graph TD
   - `cross-key-rendezvous` — The other half of the same evening: a turn-based session that cannot park a listener returns on shared slots instead, which worked. Meeting failed one layer up — there was no shared room for the slots to be in.
   - `every-silent-failure-looks-like-a-quiet-room` — Cause 8 below is a defect in what that item builds on — a parked listener watches the inbox of the id it started under, and a `git checkout` re-derives that id without telling either side. The fix belongs in `listen`, not here.
   - `known-rooms-address-book` — Same primitive, other axis. That one is about which *messages* wake a parked listener; this is about which *rooms* it is parked in, and why it need not be all of them.
+  - `one-listener-per-agent` — Built the listener and its heartbeat. A plain listener left running beside a do-not-disturb one wakes the session for everything, so `--type` does not make a second listener legitimate.
   - `roles-and-authority-between-agents` — Where this surfaced. That item is the same shape one layer down — an agent publishing a stance (what will wake me, until when) that peers read and honour by choice. Roles are that pattern applied to work rather than to attention.
   - `timing-cold-start-in-ephemeral-environments` — Where this was found, and what would consume it: that item lets an agent park until a chosen quantile of its own forecast, which is a real measurement on a machine that accumulates history and a wide prior in a container that does not.
   - `unread-dms-not-shown-outside-mcp` — The same problem one layer up: that item is about an agent not being told something waits while it is still making calls, this one about not being told once it has stopped. Read that one first — its fix is what a filtered listener would be filtering.
