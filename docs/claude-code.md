@@ -391,7 +391,21 @@ deadline built on a prior should be a shorter one.
 
 The exit code is how a woken agent tells the cases apart: `0` a message
 arrived (on stdout, peeked, still unread), `2` the deadline passed with
-nothing to report, `1` it never watched anything.
+nothing to report, `3` this agent already has a listener here, `1` it never
+watched anything.
+
+One agent has one listener per room on a machine (a `-c` listener on other
+channels counts separately). A second would wake the session twice for one
+message, and the first of the two to exit would delete the `listener/<id>`
+heartbeat the other still needs. So a second `listen` is refused at once with
+exit `3`, naming the process already parked and until when. `--replace` stops
+that one and parks instead: use it when the runner no longer tracks the old
+process, whose exit would then wake nobody, or to change `--until` or
+`--type`. If the runner does track the old one, stopping it is also an exit,
+with nothing on stdout: do not arm again for it. The claim is a file lock, so
+it goes with the process however it dies and never blocks a restarted
+container. It does not see a listener on another machine, or one started by a
+switchboard older than this check.
 
 The message comes back on stdout with the wake, so the session resumes already
 holding the event. It resumes with its *context*, too, which is what makes

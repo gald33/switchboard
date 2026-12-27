@@ -40,6 +40,7 @@ from . import (
     invite,
     knownrooms,
     pairing,
+    parking,
     rendezvous,
     rooms,
     sharing,
@@ -3095,9 +3096,11 @@ _DND_MEANS = (
 #: kept: the woken session has to get to its inbox, and that is a turn.
 _HOLD_GRACE = 3600.0
 
-#: 0 woken, 1 never watched anything, 2 reached the deadline. Distinct because
-#: a woken agent has to tell them apart to know what to do next.
+#: 0 woken, 1 never watched anything, 2 reached the deadline, 3 this agent
+#: already has a listener here. Distinct because a woken agent has to tell
+#: them apart to know what to do next: after 3, arming again is the mistake.
 EXIT_DEADLINE = 2
+EXIT_ALREADY_PARKED = 3
 
 
 def _listen_deadline(args: argparse.Namespace) -> tuple[float | None, str]:
@@ -4450,6 +4453,41 @@ def cmd_listen(args: argparse.Namespace) -> int:
     identity = detect_identity(agent_id=args.agent_id)
     heartbeat_ttl = args.ttl or _LISTEN_TTL
     posts = _listen_posts(args, identity)
+    with parking.Seat(parking.seat_path(
+            posts[0].hub.config.url, posts[0].workspace, posts[0].agent_id,
+            posts[0].channels)) as seat:
+        try:
+            seat.take(until=deadline, replace=getattr(args, "replace", False))
+        except parking.AlreadyParked as exc:
+            _say_already_parked(exc, posts[0])
+            return EXIT_ALREADY_PARKED
+        if seat.replaced is not None:
+            print(f"listen: stopped this agent's earlier listener (pid {seat.replaced}); "
+                  "its exit is not a message", file=sys.stderr)
+        return _listen_parked(args, identity, posts, wake, deadline, source,
+                              described, heartbeat_ttl)
+
+
+def _say_already_parked(exc: parking.AlreadyParked, post: _Post) -> None:
+    pid, until = exc.holder.get("pid"), exc.holder.get("until")
+    if isinstance(until, (int, float)):
+        ends = "until " + datetime.fromtimestamp(until, timezone.utc).isoformat()
+    else:
+        ends = "with no end given" if exc.holder else "just now"
+    print(f"listen: {post.agent_id} already has a listener in {post}, "
+          f"parked {ends}" + (f" (pid {pid})" if pid else "")
+          + (f"; could not replace it: {exc.why}" if exc.why else ""),
+          file=sys.stderr)
+    if not exc.why:
+        print("listen: leave it: its exit is your wake. If your runner is not "
+              "tracking that process, it will wake nobody: run this again with "
+              "--replace", file=sys.stderr)
+
+
+def _listen_parked(args: argparse.Namespace, identity: Identity, posts: list[_Post],
+                   wake: _Wake, deadline: float | None, source: str, described: str,
+                   heartbeat_ttl: float) -> int:
+    """The wait itself, once this process is the agent's one listener."""
     primary = posts[0].hub
 
     # The room, before the wait. A listener on the wrong hub or in the
@@ -9466,8 +9504,8 @@ def build_parser() -> argparse.ArgumentParser:
                     "lobby every holder of your key shares, so you are findable "
                     "from other repos while you wait (--no-lobby opts out), and in "
                     "your paired machines' rooms (--no-pairs opts out). Exit "
-                    "0 a message arrived, 2 the deadline passed, 1 it never "
-                    "watched anything.",
+                    "0 a message arrived, 2 the deadline passed, 3 this agent "
+                    "already has a listener here, 1 it never watched anything.",
     )
     p.add_argument("-c", "--channel", action="append",
                    help="wake on these channels instead of this agent's own inbox")
@@ -9496,6 +9534,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"heartbeat TTL in seconds (default {int(_LISTEN_TTL)})")
     p.add_argument("--max-fails", type=int, default=5,
                    help="consecutive hub errors tolerated before giving up")
+    p.add_argument("--replace", action="store_true",
+                   help="stop the listener this agent already has here and park "
+                        "instead. Without it a second one is refused (exit 3). For "
+                        "a listener your runner no longer tracks, or to change "
+                        "--until or --type.")
     p.add_argument("--no-lobby", action="store_true",
                    help="park only in the room named. By default one listener also "
                         "parks in the lobby every holder of this key shares, so a "

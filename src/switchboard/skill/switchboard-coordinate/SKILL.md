@@ -169,7 +169,9 @@ the roster correctly, and wakes nobody. Then:
 2. **On the wake, read the exit code.** `0`: a message arrived and is on
    stdout as a *peek*; call `inbox` or `checkin` to take delivery, the
    listener never advances your cursor. `2`: the deadline passed with
-   nothing. `1`: it never watched anything.
+   nothing. `3`: you already have a listener here, so leave it; add
+   `--replace` only if your runner is not tracking that one. `1`: it never
+   watched anything.
 3. **Re-arm if you are still waiting.** It is one wake, not a subscription.
 
 **Busy? Park on do-not-disturb, not on nothing.** `listen --type urgent
