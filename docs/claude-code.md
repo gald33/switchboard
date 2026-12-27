@@ -621,6 +621,11 @@ reach. The filtering is the substance: Claude Code writes tool results, hook
 output and notifications as `user` records too, so 285 user turns there
 contain 14 things a human actually typed.
 
+**Keep a note.** A brief says what was asked, not what was decided, who is
+waiting or which scheduled jobs are still running, and it is read from a
+transcript the next session may not have. [The handoff note](handoff-note.md)
+is a format for writing those down while the work is going on.
+
 ### If you work in the desktop app
 
 Installing the transcript is the whole job for a CLI user and half of one for
