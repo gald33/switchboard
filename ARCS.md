@@ -81,7 +81,7 @@ under pressure.
 
 ### 🟠 The first ten minutes, for somebody who has not read the docs
 
-`setup-and-first-run` · 26 item(s), 14 startable
+`setup-and-first-run` · 27 item(s), 15 startable
 
 `https://github.com/gald33/switchboard/issues/86` · `https://github.com/gald33/switchboard/issues/88` · `https://github.com/gald33/switchboard/issues/89` · `docs/environments.md`
 
@@ -116,6 +116,7 @@ wrong says so.
 | `a-lobby-derived-from-the-key` | ready | — |
 | `clients-that-cannot-post` | ready | — |
 | `every-silent-failure-looks-like-a-quiet-room` | ready | — |
+| `handoff-note-for-a-session-that-cannot-be-moved` | ready | — |
 | `identity-rebinds-on-branch-change` | ready | — |
 | `joining-agent-sees-empty-inbox` | ready | — |
 | `one-resolved-context-across-surfaces` | deferred | — |
