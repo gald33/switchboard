@@ -665,3 +665,127 @@ def test_do_not_disturb_is_declared_and_keeps_deferred_mail_alive(listener):
     expires = datetime.fromisoformat(waiting[0]["expires_at"].replace("Z", "+00:00"))
     created = datetime.fromisoformat(waiting[0]["created_at"].replace("Z", "+00:00"))
     assert (expires - created).total_seconds() > 3000
+
+
+# --- one listener per agent ------------------------------------------------
+
+
+def _parked(proc):
+    """Wait for the line that says it is parked, and return it."""
+    for line in proc.stderr:
+        if "parked as" in line:
+            return line
+    pytest.fail(f"never parked: exit {proc.wait(timeout=10)}")
+
+
+def _heartbeat(listener):
+    """The heartbeat's value; written a moment after the parked line."""
+    peer = listener.client("peer")
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        found = peer.board_get(f"listener/{listener.agent_id}")
+        if found:
+            return found.get("value", found)
+        time.sleep(0.1)
+    pytest.fail("no heartbeat")
+
+
+@pytest.fixture
+def park(listener):
+    started = []
+
+    def go(*args):
+        proc = listener.start(*args)
+        started.append(proc)
+        _parked(proc)
+        return proc
+
+    yield go
+    for proc in started:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate(timeout=10)
+
+
+def test_a_second_listener_is_refused_and_the_first_still_wakes(listener, park):
+    first = park("--until", "+60")
+    _heartbeat(listener)
+
+    # Different --until and --type on purpose: neither makes it another seat.
+    second = listener("--until", "+50", "--type", "urgent", timeout=30)
+
+    assert second.returncode == 3, second.stderr
+    assert f"pid {first.pid}" in second.stderr
+    assert "--replace" in second.stderr
+    assert second.stdout == ""
+    # Refusing must not have touched the heartbeat the first one owns.
+    target = listener.agent_id
+    peer = listener.client("peer")
+    assert _heartbeat(listener)["pid"] == first.pid
+    peer.post(f"@{target}", "for the first")
+    out, _ = first.communicate(timeout=30)
+    assert first.returncode == 0
+    assert json.loads(out)["messages"][0]["body"] == "for the first"
+
+
+def test_a_listener_on_other_channels_is_another_seat(listener, park):
+    park("--until", "+60")
+    assert listener("--until", "+2", "-c", "deploys", timeout=30).returncode == 2
+
+
+def test_the_seat_is_free_again_after_an_ordinary_exit(listener):
+    assert listener("--until", "+1", timeout=30).returncode == 2
+    assert listener("--until", "+1", timeout=30).returncode == 2
+
+
+def test_a_killed_listener_never_blocks_the_next(listener, park):
+    """The heartbeat outlives a kill by its TTL; the claim must not."""
+    first = park("--until", "+60")
+    _heartbeat(listener)
+    first.kill()
+    first.wait(timeout=10)
+    assert _heartbeat(listener)["pid"] == first.pid
+    assert listener("--until", "+1", timeout=30).returncode == 2
+
+
+def test_replace_stops_the_first_and_takes_its_place(listener, park):
+    first = park("--until", "+60")
+    second = park("--until", "+60", "--replace")
+    assert first.wait(timeout=10) != 0
+    assert second.poll() is None
+    listener.client("peer").post(f"@{listener.agent_id}", "for the second")
+    out, _ = second.communicate(timeout=30)
+    assert json.loads(out)["messages"][0]["body"] == "for the second"
+
+
+def test_replace_with_nothing_parked_just_parks(listener):
+    result = listener("--until", "+1", "--replace", timeout=30)
+    assert result.returncode == 2, result.stderr
+
+
+def test_replace_will_not_signal_a_pid_from_another_host(tmp_path):
+    """A shared temp directory can carry another container's pid, which here
+    names some unrelated process."""
+    from switchboard import parking
+
+    path = tmp_path / "seat.lock"
+    bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        with parking.Seat(path) as held:
+            assert held.take()
+            path.write_text(json.dumps({"pid": bystander.pid, "host": "elsewhere"}))
+            with pytest.raises(parking.AlreadyParked) as refused:
+                parking.Seat(path).take(replace=True)
+            assert "another host" in refused.value.why
+            assert bystander.poll() is None
+    finally:
+        bystander.kill()
+        bystander.wait(timeout=10)
+
+
+def test_a_place_that_cannot_lock_parks_unguarded(tmp_path):
+    from switchboard import parking
+
+    blocked = tmp_path / "file"
+    blocked.write_text("")
+    assert parking.Seat(blocked / "switchboard" / "x.lock").take() is False

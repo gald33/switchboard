@@ -21,7 +21,8 @@
 # the woken session calls `inbox` itself to take delivery.
 #
 # Exit codes: 0 a message arrived (on stdout), 2 the deadline passed with
-# nothing to report, 1 it never watched anything.
+# nothing to report, 3 this agent already has a listener here (leave it), 1 it
+# never watched anything.
 #
 # Usage:
 #   sh .switchboard/wake-on-message.sh --until forecast:p50

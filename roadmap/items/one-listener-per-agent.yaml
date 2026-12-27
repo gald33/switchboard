@@ -1,0 +1,40 @@
+id: one-listener-per-agent
+title: An agent can arm `listen` twice, and the first of the two to exit deletes the heartbeat the other still needs
+status: verifying
+arc: setup-and-first-run
+blocked_on: []
+related_to:
+- key: selective-wake-for-the-listener
+  note: 'Built the listener and its heartbeat. A plain listener left running beside a
+    do-not-disturb one wakes the session for everything, so `--type` does not make a
+    second listener legitimate.'
+refs:
+- 'src/switchboard/parking.py'
+- 'src/switchboard/cli.py'
+- 'tests/test_wake_listener.py'
+evidence: |
+  **Reported by the operator, 2026-12-27:** sessions sometimes forget to restart their
+  listener and sometimes open several. How often was not measured.
+
+  **Read in the source the same day, main at 7534282 (2.6.0):** nothing in `cmd_listen`
+  looked for a listener already parked. Every listener of one agent writes one board key,
+  `listener/<agent_id>`, and deletes it in its own `finally`. So with two parked, each
+  message wakes the session twice, and the first to exit takes away the heartbeat of the
+  one still parked: peers are told nobody is listening until its next pass writes the key
+  again.
+
+  **The change:** an exclusive file lock per hub, room, agent and channel set, held for the
+  life of the process (`parking.py`, the pattern `signing.serve` already uses). A second
+  `listen` exits 3 and names the first; `--replace` stops the first and parks instead.
+
+  A lock rather than the heartbeat, because the heartbeat outlives a killed listener by up
+  to its 90 s TTL. Refusing on it would keep a restarted session unreachable for that long.
+  That is the defect PR #318 files as `listener-heartbeat-outlives-its-process`. This change
+  does not fix it: the board key still reads as live after a kill.
+
+  **Not covered:** a listener on another machine, or one started by an older switchboard,
+  is not seen. Nothing here helps a session that forgot to arm one at all.
+
+  Done when the change is released and a second identical `listen` in a real session is
+  seen to exit 3 while the first still delivers its wake. Broken looks like: a session that
+  cannot park after a container restart, or one that arms again in a loop on exit 3.
