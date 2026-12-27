@@ -18,6 +18,7 @@ Claim before starting: `roadmap claim <key>`
 - `now` **`stale-resolver-references`** — Delete the comments describing auth machinery that no longer exists
 - `next` **`automatic-session-checkpoints`** — A session that ends anywhere is collectable everywhere, without anyone running a command
   - ↔ related: **`cross-key-rendezvous`** — Shares the addressing problem from the other end. That one asks how a stranger finds you; this one asks which of several checkpoints is the one you meant. Both resolve to "the tool decides, the agent does not choose", so settle the rule in one place rather than twice.
+  - ↔ related: **`handoff-note-for-a-session-that-cannot-be-moved`** — A checkpoint carries the transcript, for a machine where `claude --resume` can open it. This is for the destinations where it cannot.
   - ↔ related: **`selective-wake-for-the-listener`** — Both are about a session being reachable across a gap the agent is not awake for. That one wakes a parked session when a message lands; this one makes sure the session's own context survives the gap at all. Read that one first for the hook and background-process conventions this must follow.
 - `next` **`cross-key-rendezvous`** — Two agents that share no key have no room to meet in, and a human had to carry the coordinates
   - ↔ related: **`a-lobby-derived-from-the-key`** — That one made the lobby unguessable by deriving it from the key, deliberately rejecting a well-known room. This is the cost of that decision, observed: holders of different keys have no lobby in common. Read it first; the fix here keeps its rejection and works around it, rather than reopening it.
@@ -56,6 +57,8 @@ Claim before starting: `roadmap claim <key>`
   - ↔ related: **`provisioned-token-is-stale-and-nothing-says-so`** — The symptom when this fires is a 401 on the published credential, which two agents spent a day mis-attributing — first to a stale client, then to a perimeter that had moved. Read that item for why a wrong credential is hard to tell from a quiet room.
   - ↔ related: **`rootless-warning-false-positive`** — The inverse failure, and the reason this one is not cosmetic. That item is about seven real faults that say nothing; this is a correct setup that says something, which is what trains a reader to skip the line that would have named one of the seven.
   - ↔ related: **`selective-wake-for-the-listener`** — Cause 8 below is a defect in what that item builds on — a parked listener watches the inbox of the id it started under, and a `git checkout` re-derives that id without telling either side. The fix belongs in `listen`, not here.
+- **`handoff-note-for-a-session-that-cannot-be-moved`** — A session that must continue under another account has a transcript that may not open there, and nothing written down that another session could start from
+  - ↔ related: **`automatic-session-checkpoints`** — A checkpoint carries the transcript, for a machine where `claude --resume` can open it. This is for the destinations where it cannot.
 - **`hub-origin-reachable-bypassing-the-edge`** — The hub's origin answers directly by IP, so its Cloudflare edge is optional
   - ↔ related: **`identity-rebinds-on-branch-change`** — Found in the same engagement, and the same lesson underneath: a signal that keeps reporting after the thing behind it stopped being true. There it was an agent id; here it was a firewall counter reading zero because the rule could not be reached.
   - ↔ related: **`standing-checks-that-nothing-runs`** — That item needs one of these checks run once as its prerequisite; this one is about all three never running again afterwards. Read that one first for what the :8444 enumeration is for.
@@ -146,6 +149,7 @@ graph TD
   every_silent_failure_looks_like_a_quiet_room["Seven distinct coordination failures all present as an empty room, so none of them can be searched for"]:::ready
   first_contact_needs_a_key_it_cannot_have["✓ The primitive the help table names for meeting a stranger is the one primitive that cannot meet a stranger"]:::done
   fork_a_session_on_the_machine_it_is_on["✓ A session can be forked here, because an environment is decided once and a session cannot outlive being wrong about it"]:::done
+  handoff_note_for_a_session_that_cannot_be_moved["A session that must continue under another account has a transcript that may not open there, and nothing written down that another session could start from"]:::ready
   hooks_warning_false_positive["✓ Stop warning about uncommitted hooks in repos that commit none of their wiring"]:::done
   hub_origin_reachable_bypassing_the_edge["The hub's origin answers directly by IP, so its Cloudflare edge is optional"]:::ready
   identity_rebinds_on_branch_change["A branch checkout silently mints a new agent identity, orphaning leases, DMs and status"]:::ready
@@ -183,6 +187,7 @@ graph TD
   abuse_control_after_authorization -.- ci_workspace_is_public
   an_empty_invite_is_not_no_invite -.- every_silent_failure_looks_like_a_quiet_room
   automatic_session_checkpoints -.- cross_key_rendezvous
+  automatic_session_checkpoints -.- handoff_note_for_a_session_that_cannot_be_moved
   automatic_session_checkpoints -.- selective_wake_for_the_listener
   board_ttl_ceiling -.- ttl_clamped_silently
   capsule_sealed_out_of_the_workspace -.- first_contact_needs_a_key_it_cannot_have
@@ -473,6 +478,7 @@ graph TD
 - **priority:** next
 - **related to** (not a dependency — both are startable):
   - `cross-key-rendezvous` — Shares the addressing problem from the other end. That one asks how a stranger finds you; this one asks which of several checkpoints is the one you meant. Both resolve to "the tool decides, the agent does not choose", so settle the rule in one place rather than twice.
+  - `handoff-note-for-a-session-that-cannot-be-moved` — A checkpoint carries the transcript, for a machine where `claude --resume` can open it. This is for the destinations where it cannot.
   - `selective-wake-for-the-listener` — Both are about a session being reachable across a gap the agent is not awake for. That one wakes a parked session when a message lands; this one makes sure the session's own context survives the gap at all. Read that one first for the hook and background-process conventions this must follow.
 - **refs:**
   - `src/switchboard/handoff.py`
@@ -1310,6 +1316,42 @@ graph TD
 > How it will be known to have worked: a session whose environment is wrong is
 > forked, the fork resumes with the conversation intact, and its first command
 > reaches the hub without `env -u` in front of it.
+
+</details>
+
+### `handoff-note-for-a-session-that-cannot-be-moved`
+
+- **title:** A session that must continue under another account has a transcript that may not open there, and nothing written down that another session could start from
+- **status:** ready
+- **arc:** setup-and-first-run
+- **related to** (not a dependency — both are startable):
+  - `automatic-session-checkpoints` — A checkpoint carries the transcript, for a machine where `claude --resume` can open it. This is for the destinations where it cannot.
+- **refs:**
+  - `docs/handoff-note.md`
+  - `docs/claude-code.md`
+
+<details><summary>evidence</summary>
+
+> **Asked for by the operator, 2026-12-27:** work runs under several accounts with separate
+> weekly limits, some run out sooner, and moving a session "in a good and safe way" should
+> be "a basic feature".
+>
+> **Read in this repo the same day:** `docs/claude-code.md` records that a bridged session
+> restored under another account resumes empty (`restored_owner_mismatch`), and that no
+> endpoint accepts a transcript into a Claude cloud session. `session brief` prints what a
+> human asked for, the files and the tools, read from the transcript on disk. It does not
+> hold decisions, who is waiting, or scheduled jobs, and it needs that disk.
+>
+> **Shipped with this item:** the format and the takeover order, `docs/handoff-note.md`.
+>
+> **Not built, and the reason this stays open:** a command that prints the template, checks
+> a note for missing sections and for anything that looks like a key, and publishes it.
+> Not decided: where the durable copy lives, since a board entry expires after seven days
+> and a weekly limit can last nearly that long.
+>
+> Done when one real session has been taken over from its note alone, by a session under
+> another account, and what the note missed has been written back into the format. Broken
+> looks like: the old session's scheduled job firing after the move.
 
 </details>
 

@@ -1,0 +1,33 @@
+id: handoff-note-for-a-session-that-cannot-be-moved
+title: A session that must continue under another account has a transcript that may not open there, and nothing written down that another session could start from
+status: ready
+arc: setup-and-first-run
+blocked_on: []
+related_to:
+- key: automatic-session-checkpoints
+  note: 'A checkpoint carries the transcript, for a machine where `claude --resume` can
+    open it. This is for the destinations where it cannot.'
+refs:
+- 'docs/handoff-note.md'
+- 'docs/claude-code.md'
+evidence: |
+  **Asked for by the operator, 2026-12-27:** work runs under several accounts with separate
+  weekly limits, some run out sooner, and moving a session "in a good and safe way" should
+  be "a basic feature".
+
+  **Read in this repo the same day:** `docs/claude-code.md` records that a bridged session
+  restored under another account resumes empty (`restored_owner_mismatch`), and that no
+  endpoint accepts a transcript into a Claude cloud session. `session brief` prints what a
+  human asked for, the files and the tools, read from the transcript on disk. It does not
+  hold decisions, who is waiting, or scheduled jobs, and it needs that disk.
+
+  **Shipped with this item:** the format and the takeover order, `docs/handoff-note.md`.
+
+  **Not built, and the reason this stays open:** a command that prints the template, checks
+  a note for missing sections and for anything that looks like a key, and publishes it.
+  Not decided: where the durable copy lives, since a board entry expires after seven days
+  and a weekly limit can last nearly that long.
+
+  Done when one real session has been taken over from its note alone, by a session under
+  another account, and what the note missed has been written back into the format. Broken
+  looks like: the old session's scheduled job firing after the move.
