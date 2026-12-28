@@ -4,7 +4,8 @@
 # docs/deployment.md, "Limiting what the runner runs".
 #
 # Install a copy on the host, outside the runner's directory and any checkout.
-# Uses shell builtins only, and reads only variables the runner sets itself.
+# Uses shell builtins only. UNTESTED on a real runner: see the docs before
+# relying on it.
 if [[ ${GITHUB_REPOSITORY-} == gald33/switchboard && ${GITHUB_REF-} == refs/heads/main ]]; then
   case ${GITHUB_EVENT_NAME-} in
     push | workflow_dispatch) exit 0 ;;
@@ -12,7 +13,7 @@ if [[ ${GITHUB_REPOSITORY-} == gald33/switchboard && ${GITHUB_REF-} == refs/head
 fi
 
 echo "Refused: this runner takes pushes and manual runs on main only."
-# A failing hook fails the job but still lets steps marked `if: always()` run,
-# so stop the process that would run them: the runner's worker, our parent.
+# Failing is not enough: stop the runner's worker, our parent, so that nothing
+# later in the job runs.
 kill -KILL "$PPID"
 exit 1
