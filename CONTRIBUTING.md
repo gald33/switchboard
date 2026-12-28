@@ -47,7 +47,8 @@ named `switchboard-<thing>` and live one directory each under `extras/`.
 
 ## Things to preserve
 
-**The client, CLI and MCP bridge must depend only on `httpx`.** An agent
+**The client, CLI and MCP bridge must depend only on `httpx`** (with its
+`socks` extra, so a SOCKS proxy in the environment does not stop startup). An agent
 should be able to join a hub without installing FastAPI. CI has a job that
 fails if a server import leaks into them.
 

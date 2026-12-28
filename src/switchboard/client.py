@@ -451,6 +451,12 @@ _JSON_VALUED = {"message.body", "board.value"}
 #: is not a key mismatch, and silently returning None for it would hide that.
 _TOLERATE_UNREADABLE = {"agents", "agent", "entries", "leases"}
 
+#: What `inbox` adds to `tolerate`. The cursor has moved by the time a body is
+#: opened, so raising would lose that message and everything read with it. An
+#: envelope this key cannot open is kept and marked instead; a value that is
+#: not an envelope at all is still refused, as everywhere.
+_KEEP_SEALED = "sealed messages"
+
 
 #: One definition, in crypto.py, where the envelope is. This name stays
 #: because it is used throughout this module.
@@ -1201,6 +1207,9 @@ class _Base:
         already uses.
         """
         for message in messages:
+            if message.get("wrong_key"):
+                self._stash_unopened(message)
+                continue
             if message.get("type") not in WHISPER_TYPES:
                 continue
             sender = message.get("from")
@@ -1232,7 +1241,21 @@ class _Base:
         self._stash.put(self.workspace, self.agent_id, message)
 
     def _try_open_whisper(self, message: dict[str, Any]) -> bool:
-        """Open one stashed whisper with the keys known now. Never raises."""
+        """Open one stashed message with the keys known now. Never raises."""
+        if message.get("wrong_key"):
+            # Sealed to a workspace key this client did not have. Tried again
+            # in case it now does, say after an upgrade.
+            if self.cipher is None:
+                return False
+            try:
+                opened = self.cipher.unseal(message["body"], "message.body")
+            except DecryptionError:
+                return False
+            if _is_labelled(opened):
+                message["channel"], opened = opened["ch"], opened["b"]
+            message["body"] = opened
+            del message["wrong_key"]
+            return True
         sender = message.get("from")
         peer_key = (
             self._peer_exchange_keys.get(sender)
@@ -1477,6 +1500,10 @@ class _Base:
                             else cipher.unseal_text(item[field], context)
                         )
                     except DecryptionError:
+                        if (key == "messages" and _KEEP_SEALED in tolerate
+                                and looks_sealed(item[field])):
+                            item["unreadable"] = item["wrong_key"] = True
+                            continue
                         if key not in tolerate:
                             raise
                         # A peer on a different key. Mark it and keep going, so
@@ -1730,7 +1757,8 @@ class Client(_Base):
         if since is not None:
             params["since"] = since
         self._learn_peers_before_reading()
-        messages = self._call("GET", "/inbox", cipher=cipher, params=params)["messages"]
+        messages = self._call("GET", "/inbox", cipher=cipher, params=params,
+                              tolerate=frozenset({_KEEP_SEALED}))["messages"]
         fresh = self._open_whispers(messages)
         # Anything the stash can open now goes first: it arrived first, and a
         # reader that stops at the newest thing would miss it twice.
@@ -2033,7 +2061,8 @@ class AsyncClient(_Base):
             params["channel"] = list(channels)
         if since is not None:
             params["since"] = since
-        result = await self._call("GET", "/inbox", cipher=cipher, params=params)
+        result = await self._call("GET", "/inbox", cipher=cipher, params=params,
+                                  tolerate=frozenset({_KEEP_SEALED}))
         return self._open_whispers(result["messages"])
 
     async def history(self, channel: str, *, limit: int = 50,

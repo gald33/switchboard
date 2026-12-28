@@ -21,7 +21,9 @@ classifiers = [
 # bridge speaks the stdio protocol directly (see mcp_server.py) rather than
 # taking an SDK dependency that can rename its API between majors.
 dependencies = [
-  "httpx>=0.27",
+  # `socks` because httpx reads ALL_PROXY when a client is built, and without
+  # it a SOCKS proxy there stops every command with an ImportError.
+  "httpx[socks]>=0.27",
   # Not an extra. Encryption is the default posture, so a package that cannot
   # encrypt is not a working install: `init` mints a workspace key unless told
   # otherwise, and without this the MCP server raises CryptoError at startup

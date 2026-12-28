@@ -3210,6 +3210,14 @@ class Bridge:
                 "your key can ever open."
             )
 
+        if m.get("wrong_key"):
+            out["body"] = None
+            out["hint"] = (
+                "sealed under a different key from this room's, so it could not be "
+                "opened and nothing says who really sent it. It has been marked read; "
+                "the sender has to send it again with this room's key"
+            )
+
         # Only when something is wrong. A per-message "verified" line is noise
         # on the overwhelmingly common path, and noise is how a warning stops
         # being read — the same reason the client distinguishes "unknown" from

@@ -685,6 +685,12 @@ side-scope blinded id from somewhere. Having them `say` something in the
 side channel first and reading their id off that message's `from` field
 works and needs nothing new.
 
+**A direct message under another key.** Someone who addresses you by the id the
+roster prints can reach your inbox while sealing with a key you do not hold.
+`inbox` returns it marked `unreadable` and `wrong_key`, keeps the sealed body,
+and delivers the rest. A value that is not sealed at all is still refused, and
+that does fail the read.
+
 ## Sealed to one peer: `whisper`
 
 A side channel needs a key minted and handed over out of band before either
