@@ -3210,6 +3210,12 @@ class Bridge:
                 "your key can ever open."
             )
 
+        if m.get("unsealed"):
+            out["hint"] = (
+                "arrived unencrypted in an encrypted room, so its contents are withheld: "
+                "nothing says who wrote it. It has been marked read"
+            )
+
         if m.get("wrong_key"):
             out["body"] = None
             out["hint"] = (

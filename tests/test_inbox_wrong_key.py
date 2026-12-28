@@ -10,7 +10,7 @@ import pytest
 from test_mcp import call, make_bridge
 
 from switchboard import mcp_server
-from switchboard.crypto import DecryptionError, generate_key, looks_sealed
+from switchboard.crypto import generate_key, looks_sealed
 from switchboard.testing import hub as make_hub
 
 WS = "wrong-key-dm"
@@ -92,9 +92,35 @@ def test_a_kept_message_comes_back_once_it_can_be_opened(room):
     assert (got["channel"], got["body"], got["recovered"]) == ("build", "late", True)
 
 
-def test_plaintext_in_a_sealed_room_is_still_refused(room):
+def test_plaintext_in_a_sealed_room_is_withheld_and_the_rest_arrive(room):
     reader = room.client("reader")
+    room.client("friend").send(reader.agent_id, "readable")
+    room.client("plain", key="").send(reader.agent_id, "not sealed at all")
+    good, bad = reader.inbox()
+    assert good["body"] == "readable"
+    assert bad["unreadable"] and bad["unsealed"] and bad["body"] is None
+    assert "not sealed at all" not in str(bad)
+    kept = []
+    reader._stash.recover(WS, reader.agent_id, lambda m: kept.append(m) or False)
+    assert kept == []
+
+
+def test_the_mcp_and_cli_inboxes_never_show_the_plaintext(room, monkeypatch, capsys):
+    from switchboard import cli
+
+    monkeypatch.setattr(mcp_server, "Client", room.client_class())
+    monkeypatch.setattr(cli, "Client", room.client_class())
+    monkeypatch.setenv("SWITCHBOARD_WORKSPACE", WS)
+    monkeypatch.setenv("SWITCHBOARD_KEY", room.key)
+    monkeypatch.setenv("SWITCHBOARD_URL", room.url)
     plain = room.client("plain", key="")
-    plain.send(reader.agent_id, "not sealed at all")
-    with pytest.raises(DecryptionError, match="plaintext"):
-        reader.inbox()
+    bridge = make_bridge(room, "bridged")
+    plain.send(bridge.client.agent_id, "not sealed at all")
+    out, is_error = call(bridge, "inbox")
+    assert not is_error and "not sealed at all" not in str(out)
+    assert "withheld" in out["messages"][0]["hint"]
+
+    plain.send(room.client("reader").agent_id, "not sealed at all")
+    assert cli.main(["--agent-id", "reader", "inbox"]) == 0
+    printed = capsys.readouterr().out
+    assert "withheld" in printed and "not sealed at all" not in printed

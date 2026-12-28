@@ -452,9 +452,9 @@ _JSON_VALUED = {"message.body", "board.value"}
 _TOLERATE_UNREADABLE = {"agents", "agent", "entries", "leases"}
 
 #: What `inbox` adds to `tolerate`. The cursor has moved by the time a body is
-#: opened, so raising would lose that message and everything read with it. An
-#: envelope this key cannot open is kept and marked instead; a value that is
-#: not an envelope at all is still refused, as everywhere.
+#: opened, so raising would lose that message and everything read with it. The
+#: message is marked instead: an envelope this key cannot open is kept, and a
+#: value that is not an envelope at all is refused by withholding its contents.
 _KEEP_SEALED = "sealed messages"
 
 
@@ -1207,6 +1207,8 @@ class _Base:
         already uses.
         """
         for message in messages:
+            if message.get("unsealed"):
+                continue                  # withheld: nothing to open or keep
             if message.get("wrong_key"):
                 self._stash_unopened(message)
                 continue
@@ -1500,9 +1502,13 @@ class _Base:
                             else cipher.unseal_text(item[field], context)
                         )
                     except DecryptionError:
-                        if (key == "messages" and _KEEP_SEALED in tolerate
-                                and looks_sealed(item[field])):
-                            item["unreadable"] = item["wrong_key"] = True
+                        if key == "messages" and _KEEP_SEALED in tolerate:
+                            item["unreadable"] = True
+                            if looks_sealed(item[field]):
+                                item["wrong_key"] = True
+                            else:
+                                item[field] = None
+                                item["unsealed"] = True
                             continue
                         if key not in tolerate:
                             raise

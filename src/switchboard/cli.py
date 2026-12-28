@@ -2971,6 +2971,9 @@ def _unopenable_note(message: dict[str, Any], *, peek: bool) -> str | None:
     it, which is the whole defect — the capability was there and the sentence
     was not. Nothing is said on a peek, because then nothing was consumed.
     """
+    if message.get("unsealed"):
+        return ("  ^ arrived unencrypted in an encrypted room, so its contents are "
+                "withheld.")
     if message.get("wrong_key"):
         return ("  ^ sealed under a different key from this room's, so it could not be "
                 "opened. Ask the sender to check their key and send it again.")
@@ -3048,7 +3051,8 @@ def cmd_inbox(args: argparse.Namespace) -> int:
         if m.get("type") and m["type"] != "note":
             head += f" {fmt.dim('[' + m['type'] + ']')}"
         print(head)
-        print(f"  {'(sealed)' if m.get('wrong_key') else _body_text(m['body'])}")
+        withheld = "(sealed)" if m.get("wrong_key") else "(withheld)" if m.get("unsealed") else ""
+        print(f"  {withheld or _body_text(m['body'])}")
         note = _unopenable_note(m, peek=args.peek)
         if note:
             print(fmt.dim(note))

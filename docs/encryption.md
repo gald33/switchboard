@@ -688,8 +688,8 @@ works and needs nothing new.
 **A direct message under another key.** Someone who addresses you by the id the
 roster prints can reach your inbox while sealing with a key you do not hold.
 `inbox` returns it marked `unreadable` and `wrong_key`, keeps the sealed body,
-and delivers the rest. A value that is not sealed at all is still refused, and
-that does fail the read.
+and delivers the rest. A value that is not sealed at all is refused: it comes
+back marked `unreadable` and `unsealed` with its contents withheld.
 
 ## Sealed to one peer: `whisper`
 
