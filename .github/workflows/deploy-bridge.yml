@@ -1,0 +1,39 @@
+name: Deploy hosted bridge (self-hosted)
+
+# Puts the image pinned in deploy/bridge-image.env on the host that runs the
+# bridge. Only the `bridge` compose service is touched; the hub has its own
+# workflow (deploy.yml). It does not fetch into the host's checkout: it uses
+# the compose files and .env the running container was started from, and
+# changes BRIDGE_IMAGE there. See deploy/bridge_deploy.py.
+#
+# The runner is self-hosted and this repository is public, so this must never
+# run for a pull request.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - deploy/bridge-image.env
+      - deploy/bridge_deploy.py
+      - .github/workflows/deploy-bridge.yml
+  workflow_dispatch:
+
+concurrency:
+  group: bridge-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, switchboard]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Deploy the pinned bridge image
+        run: python3 deploy/bridge_deploy.py deploy/bridge-image.env

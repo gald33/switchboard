@@ -432,3 +432,20 @@ falling back to one. Don't hand-edit the mode into
 `docker-compose.yml` itself — that file is meant to stay identical to
 `origin/main` so an automated pull never has local changes to stomp on or
 conflict with.
+
+## The hosted bridge
+
+`deploy/bridge-image.env` names the image production runs, by digest, with the
+commit it was built from. Merging a change to it into `main` deploys it
+(`.github/workflows/deploy-bridge.yml`, on the same self-hosted runner as the
+hub). Check both values against the `bridge.yml` run before approving.
+
+`deploy/bridge_deploy.py` changes only `BRIDGE_IMAGE` in the `.env` the running
+bridge was started from, and only after checking that a restart would change
+nothing else. It keeps a copy of `.env` (`.env.bak.bridge-<time>`) and of the
+sign-in database (`<store>.before-deploy`, on its volume). If the new bridge
+does not answer and describe itself as the pinned image, the old `.env` and
+image are put back. A restart drops the agents the bridge holds in memory;
+linked sign-ins stay.
+
+To go back by hand, merge the previous digest and commit into the pin file.
