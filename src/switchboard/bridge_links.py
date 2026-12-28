@@ -72,7 +72,7 @@ REFRESH_GRACE_SECONDS = 60
 CODE_SECONDS = 600
 #: Sign-ins sent back to their app and not yet redeemed. An app redeems at once,
 #: so past this the oldest is dropped.
-MAX_PENDING_CODES = 256
+MAX_PENDING_CODES = 2048
 #: Where an app may ask for the code to be sent. A sign-in page is a place
 #: people paste keys; a client that could name any redirect could collect
 #: them. Loopback is allowed too, for testing on your own machine.
