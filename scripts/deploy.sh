@@ -59,7 +59,6 @@ sleep 3
 
 echo "==> Verifying"
 docker ps --filter name=switchboard --format '{{.Names}}\t{{.Status}}'
-docker logs switchboard --tail 20
 
 if ! curl -sf http://127.0.0.1:8787/health; then
   echo

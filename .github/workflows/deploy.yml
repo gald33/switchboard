@@ -23,6 +23,7 @@ on:
       - docker-compose.yml
       - pyproject.toml
       - scripts/deploy.sh
+      - deploy/hub_preflight.py
       - .github/workflows/deploy.yml
 
 concurrency:
@@ -36,7 +37,23 @@ jobs:
   deploy:
     runs-on: [self-hosted, linux, x64, switchboard]
     timeout-minutes: 20
+    # The host has no SSH host key for github.com, so a checkout with an SSH
+    # remote cannot fetch. The repository is public: read it over HTTPS, for
+    # this job only. These reach every git command below, deploy.sh's included,
+    # and change nothing in the host's configuration.
+    env:
+      GIT_CONFIG_COUNT: "2"
+      GIT_CONFIG_KEY_0: url.https://github.com/.insteadOf
+      GIT_CONFIG_VALUE_0: "git@github.com:"
+      GIT_CONFIG_KEY_1: url.https://github.com/.insteadOf
+      GIT_CONFIG_VALUE_1: ssh://git@github.com/
+      GIT_TERMINAL_PROMPT: "0"
     steps:
+      # For deploy/hub_preflight.py. The deploy itself still runs in the host's
+      # own checkout.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Run deploy script against the working copy the runner already has
         run: |
           repo_dir="${SWITCHBOARD_DEPLOY_DIR:-$HOME/switchboard}"
@@ -59,7 +76,12 @@ jobs:
           # It filters untargeted scanning at a string compare. It is not a
           # perimeter — anyone reading the repo has it — so nothing else should
           # be built on top of it.
-          git fetch --quiet origin main
+          if ! git fetch --quiet origin main; then
+            # Only the two usual SSH forms are rewritten (see `env` above).
+            echo "ERROR: could not fetch. origin reads as:" >&2
+            git ls-remote --get-url origin | sed 's#//[^/@]*@#//#' >&2
+            exit 1
+          fi
           SWITCHBOARD_TOKEN="$(git show origin/main:src/switchboard/config.py \
             | sed -n 's/^MANAGED_HUB_TOKEN = "\([^"]*\)".*/\1/p' | head -1)"
           if [ -z "$SWITCHBOARD_TOKEN" ]; then
@@ -68,4 +90,13 @@ jobs:
             exit 1
           fi
           export SWITCHBOARD_TOKEN
-          bash scripts/deploy.sh
+          python3 "$GITHUB_WORKSPACE/deploy/hub_preflight.py"
+
+          # This log is public, and the hub's own log does not belong in it. The
+          # deploy.sh that runs is the host's copy from before this deploy, so
+          # they are kept out here: `docker logs` says nothing, and any request
+          # line that still arrives is dropped.
+          docker() { if [ "$1" = logs ]; then return 0; fi; command docker "$@"; }
+          export -f docker
+          set -o pipefail
+          bash scripts/deploy.sh 2>&1 | sed -u '/HTTP\/[0-9]/d'
