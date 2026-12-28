@@ -196,6 +196,27 @@ def test_a_batch_gets_a_batch_back(served):
     assert [r["id"] for r in response.json()] == [1, 2]
 
 
+def test_a_batch_has_a_limit(served, monkeypatch):
+    server = served()
+    handled = []
+    real = mcp_server.handle_request
+
+    def counted(bridge, request):
+        handled.append(request["id"])
+        return real(bridge, request)
+
+    monkeypatch.setattr(mcp_server, "handle_request", counted)
+    most = [rpc("ping", request_id=i) for i in range(mcp_server.HTTP_MAX_BATCH)]
+    response = send(server, path=f"/mcp/{TOKEN}", body=most)
+    assert len(response.json()) == len(handled) == mcp_server.HTTP_MAX_BATCH
+
+    del handled[:]
+    response = send(server, path=f"/mcp/{TOKEN}", body=most + [rpc("ping", request_id=99)])
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == mcp_server.JSONRPC_INVALID_REQUEST
+    assert handled == []
+
+
 def test_malformed_json_is_a_parse_error(served):
     server = served()
     response = send(server, path=f"/mcp/{TOKEN}", body="{not json")

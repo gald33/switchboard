@@ -754,3 +754,12 @@ def test_a_side_room_key_sent_anyway_is_refused(hub, hosted):
                              message="hi", custom_scope={"workspace": "side", "key": "k"})
     assert is_error and payload["error"] == "unsupported_parameter"
     assert "custom_scope" in payload["detail"]
+
+
+def test_a_batch_has_a_limit_at_the_front_door(hosted):
+    server, _ = hosted
+    most = [rpc("initialize", request_id=i) for i in range(mcp_server.HTTP_MAX_BATCH + 1)]
+    response = send(server, path="/mcp", body=most)
+    assert response.status_code == 400
+    assert "Mcp-Session-Id" not in response.headers
+    assert len(send(server, path="/mcp", body=most[1:]).json()) == mcp_server.HTTP_MAX_BATCH

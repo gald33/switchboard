@@ -3572,6 +3572,8 @@ OPENAI_CHALLENGE_PATH = "/.well-known/openai-apps-challenge"
 #: Larger than any tool call this server accepts, small enough that a stray
 #: client cannot make it buffer something absurd.
 HTTP_MAX_BODY = 4 * 1024 * 1024
+#: The most messages one JSON-RPC batch may hold. Only 2025-03-26 has batches.
+HTTP_MAX_BATCH = 20
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
 
 #: What a hosted bridge's source is, and how to check a build of it. The
@@ -4706,6 +4708,10 @@ def _http_handler(resolve: Callable[[str, Any], Any], info: dict[str, Any],
             # A list is a JSON-RPC batch, which 2025-03-26 allowed and later
             # revisions dropped; answering one costs nothing.
             batch = isinstance(message, list)
+            if batch and len(message) > HTTP_MAX_BATCH:
+                self._send(400, _error(None, JSONRPC_INVALID_REQUEST,
+                                       f"a batch holds at most {HTTP_MAX_BATCH} messages"))
+                return
             try:
                 responses, extra = target.serve(message if batch else [message], self.headers)
             except _Refused as refused:
