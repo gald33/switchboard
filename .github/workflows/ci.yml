@@ -66,6 +66,12 @@ jobs:
           assert not u.find_spec("fastapi"), "importing the harness pulled in the server extra"
           PY
       - name: the MCP bridge must answer initialize with no hub running
+        # Nothing listens on the discard port, so "no hub" is true here rather
+        # than the managed one being the default. A named room, because the
+        # bridge logs the one it is in.
+        env:
+          SWITCHBOARD_URL: http://127.0.0.1:9
+          SWITCHBOARD_WORKSPACE: ci-minimal-install
         run: |
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
             | switchboard-mcp | grep -q '"serverInfo"'
