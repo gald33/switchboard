@@ -221,6 +221,22 @@ def test_pasted_room_names_are_filed():
     assert done.stdout.strip() == "['lobby -x', 'lobby -x (2)']"
 
 
+def test_pasted_settings_lines_are_parsed():
+    code = (
+        "from switchboard.bridge_links import ENV_LINE\n"
+        "assert ENV_LINE.match('SWITCHBOARD_A=' + ' ' * 200000 + 'b c') is None\n"
+        "for line, value in (('SWITCHBOARD_A=b', 'b'), ('export SWITCHBOARD_A = \"b\" ', 'b'),\n"
+        "                    (\"SWITCHBOARD_A='b'\", 'b'), ('SWITCHBOARD_A=', ''),\n"
+        "                    ('SWITCHBOARD_A=  ', ''), ('SWITCHBOARD_A=\"\"', '')):\n"
+        "    found = ENV_LINE.match(line)\n"
+        "    assert (found.group(1), found.group(3) or '') == ('SWITCHBOARD_A', value), line\n"
+        "for line in ('SWITCHBOARD_A=\"b', 'SWITCHBOARD_A=\"b\\'', 'SWITCHBOARD_A=\"', \n"
+        "             'SWITCHBOARD_A=b c', 'SWITCHBOARD_A=\" \"'):\n"
+        "    assert ENV_LINE.match(line) is None, line\n"
+    )
+    subprocess.run([sys.executable, "-c", code], timeout=30, check=True)
+
+
 def test_a_room_whose_key_was_not_pasted_is_refused():
     with pytest.raises(InviteError, match="needs key 'ops'"):
         Keyring.from_text(f"{_blob(key=K1)}\n{_blob(key=None, key_id='ops', workspace='o')}")

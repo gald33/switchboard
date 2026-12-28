@@ -119,8 +119,10 @@ def _lookup(token: str) -> str:
 
 #: `SWITCHBOARD_KEY_<ID>=...` and friends, as an environment or `.env` holds
 #: them, with or without `export` and quotes.
+#: The value is group 3, and None where it is empty.
 ENV_LINE = re.compile(
-    r"""^\s*(?:export\s+)?(SWITCHBOARD_[A-Z0-9_]+)\s*=\s*(["']?)([^"'\s]*)\2\s*$""")
+    r"""^\s*(?:export\s+)?(SWITCHBOARD_[A-Z0-9_]+)\s*=\s*"""
+    r"""(?:(["']?)([^"'\s]+)\2\s*|(["'])\4\s*)?$""")
 #: `SWITCHBOARD_KEY_*` names that are settings, not keys.
 _NOT_KEYS = {"SWITCHBOARD_KEY_EPOCH_PERIOD"}
 LOBBY = "lobby"
@@ -189,7 +191,7 @@ class Keyring:
                 ring._add_invite(Invite.decode(blob), hubs)
             match = ENV_LINE.match(line)
             if match and not invites:
-                env[match.group(1)] = match.group(3)
+                env[match.group(1)] = match.group(3) or ""
             elif not invites:
                 leftovers.extend(line.split())
         ring._add_env(env, hubs)
