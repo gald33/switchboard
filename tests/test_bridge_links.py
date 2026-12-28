@@ -22,6 +22,8 @@ import json
 import re
 import secrets
 import sqlite3
+import subprocess
+import sys
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
@@ -204,6 +206,35 @@ def test_invites_and_keys_mix_in_one_paste():
     ring = Keyring.from_text(f"{_blob(key=None, key_id='ops', note='ops')}\n"
                              f"SWITCHBOARD_KEY_OPS={K2}\nSWITCHBOARD_URL={HUB}")
     assert ring.room("ops").key == K2
+
+
+def test_pasted_room_names_are_filed():
+    code = (
+        "from switchboard.bridge_links import Keyring\n"
+        "ring = Keyring()\n"
+        "for workspace in ('one', 'two'):\n"
+        "    ring._add_room('http://hub.invalid', workspace, '', 'default', 'lobby:x')\n"
+        "print([room['name'] for room in ring.rooms])\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                          timeout=30, check=True)
+    assert done.stdout.strip() == "['lobby -x', 'lobby -x (2)']"
+
+
+def test_pasted_settings_lines_are_parsed():
+    code = (
+        "from switchboard.bridge_links import ENV_LINE\n"
+        "assert ENV_LINE.match('SWITCHBOARD_A=' + ' ' * 200000 + 'b c') is None\n"
+        "for line, value in (('SWITCHBOARD_A=b', 'b'), ('export SWITCHBOARD_A = \"b\" ', 'b'),\n"
+        "                    (\"SWITCHBOARD_A='b'\", 'b'), ('SWITCHBOARD_A=', ''),\n"
+        "                    ('SWITCHBOARD_A=  ', ''), ('SWITCHBOARD_A=\"\"', '')):\n"
+        "    found = ENV_LINE.match(line)\n"
+        "    assert (found.group(1), found.group(3) or '') == ('SWITCHBOARD_A', value), line\n"
+        "for line in ('SWITCHBOARD_A=\"b', 'SWITCHBOARD_A=\"b\\'', 'SWITCHBOARD_A=\"', \n"
+        "             'SWITCHBOARD_A=b c', 'SWITCHBOARD_A=\" \"'):\n"
+        "    assert ENV_LINE.match(line) is None, line\n"
+    )
+    subprocess.run([sys.executable, "-c", code], timeout=30, check=True)
 
 
 def test_a_room_whose_key_was_not_pasted_is_refused():

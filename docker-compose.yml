@@ -85,6 +85,8 @@ services:
       SWITCHBOARD_BRIDGE_STORE: ${SWITCHBOARD_BRIDGE_STORE:-}
       SWITCHBOARD_BRIDGE_SEAL_KEY: ${SWITCHBOARD_BRIDGE_SEAL_KEY:-}
       SWITCHBOARD_BRIDGE_REDIRECT_HOSTS: ${SWITCHBOARD_BRIDGE_REDIRECT_HOSTS:-}
+      # Off unless set to 1: the sign-in page then takes a pairing code.
+      SWITCHBOARD_BRIDGE_PAIRING: ${SWITCHBOARD_BRIDGE_PAIRING:-}
     # Agents live in memory and a restart forgets them. Only the sealed
     # sign-ins are kept, on this volume, and only when sign-in is on.
     read_only: true

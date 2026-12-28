@@ -1247,6 +1247,10 @@ class Bridge:
     #: longer holds it — and a move said only on success is said to nobody.
     _pair_note: dict[str, Any] | None = None
 
+    #: The `pair` note a hosted front door resolved for the call in progress.
+    #: The front does the resolving there, from the sign-in's own records.
+    _front_pair_note: dict[str, Any] | None = None
+
     #: When `_touch` last looked for answers to a pairing this machine started,
     #: and what it found that no response has carried yet. Kept until one does
     #: — success or error — because collecting deletes the pending handshake,
@@ -1773,7 +1777,7 @@ class Bridge:
         Move warnings no response has carried yet join this pair's note; a
         note for another pair leaves them waiting.
         """
-        note, self._pair_note = self._pair_note, None
+        note, self._pair_note = self._pair_note or self._front_pair_note, None
         if note is not None:
             warnings = list(note.get("warnings") or [])
             unseen = (self._pair_unseen or {}).pop(note.get("name", ""), ())
@@ -3624,8 +3628,8 @@ HOSTED_WITHHELD = {
     ),
     # Pairing is the one feature whose whole value is a secret that lives on
     # two machines and nowhere else; a hosted bridge is a third machine.
-    **{name: ("it keeps pairing secrets on the bridge's own machine, and a hosted "
-              "operator holding a code could answer it in place of the intended peer")
+    **{name: ("a code would pass through the conversation, and pairing secrets stay "
+              "out of tool calls: a bridge that pairs takes the code on its sign-in page")
        for name in _PAIRING_TOOLS},
     # A shared room travels over pairs and is kept beside them, so it is the
     # same third machine — holding, besides, the keys of every room offered.
@@ -4195,6 +4199,10 @@ class HostedFront:
         self.oauth = oauth
         if oauth is not None:
             oauth.prove = lambda invite: bridges.prove(invite.encode())
+            # Looked up at call time, so the tests' in-process hub reaches it.
+            oauth.connect = lambda config, *, agent_id: Client(config, agent_id=agent_id)
+        #: (link id, pair name) -> its last resolution, for PAIR_RECHECK seconds.
+        self._pair_checked: OrderedDict[tuple[str, str], tuple[Any, ...]] = OrderedDict()
         self.idle_seconds = idle_seconds
         self.max_sessions = max_sessions
         self.max_rooms = max_rooms
@@ -4381,7 +4389,9 @@ class HostedFront:
         return {**FRONT_JOIN_TOOL, "description": _SIGNED_IN_JOIN_DESCRIPTION,
                 "inputSchema": _schema({
                     "name": {**_STR, "description": (
-                        "a linked room's name, e.g. 'lobby', in place of an invite")},
+                        "a linked room's name, e.g. 'lobby', in place of an invite"
+                        + ("; or 'pair:<name>' for a paired machine"
+                           if self.oauth.pairing else ""))},
                     "invite": {**_STR, "description": (
                         "a key-less invite, starting 'swb1_', from `switchboard invite "
                         "--no-key`")},
@@ -4420,6 +4430,12 @@ class HostedFront:
             }, is_error=True))
 
         handle = arguments.pop("room", None) or (session or {}).get("room")
+        pair = pairing.parse_handle(handle)
+        if pair is not None:
+            # Before the handle table, and never past this line: a `pair:` room
+            # is that pair's work room or an error.
+            return self._pair_call(request_id, request, params, arguments, pair, session,
+                                   headers, link)
         if not handle:
             return _response(request_id, _tool_result({
                 "error": "no_room",
@@ -4448,6 +4464,137 @@ class HostedFront:
             return handle_request(bridge, {**request, "params": {**params,
                                                                  "arguments": arguments}})
 
+    # -- pairs ---------------------------------------------------------------
+
+    def _pair_names(self, link: Link) -> list[str]:
+        if self.oauth is None or not self.oauth.pairing:
+            return []
+        held = self.oauth.pairs_of(link)
+        return [pairing.handle(n) for n in held.names()] if held is not None else []
+
+    def _pair_refused(self, request_id: Any, link: Link | None,
+                      exc: PairingError) -> dict[str, Any]:
+        detail = str(exc)
+        if exc.state == "ended_by_peer":
+            detail = "The other side ended this pair. Sign in again with a new code."
+        return _response(request_id, _tool_result({
+            "error": "pairing", "state": exc.state or "error", "detail": detail,
+            **({"pairs": self._pair_names(link)} if link is not None else {}),
+        }, is_error=True))
+
+    def _pair_room(self, link: Link, name: str) -> tuple[str, dict[str, Any]]:
+        """The invite for a pair's current work room, and the `pair` note.
+
+        From this sign-in's records only. Trusted for PAIR_RECHECK seconds,
+        and only while the record it came from is still there unchanged.
+        """
+        held = self.oauth.pairs_of(link)
+        record = held.get(name) if held is not None else None
+        if record is None:
+            ended = held.verdict(name, now=time.time()) if held is not None else None
+            if ended is not None:
+                raise PairingError(str(ended["message"]), state=str(ended["state"]))
+            raise PairingError(f"this sign-in has no pair called {name!r}", state="unknown")
+        if record.quiet or not record.confirmed:
+            raise PairingError(f"pair {name!r} is not confirmed", state="unconfirmed")
+        if _hub_key(record.url) not in self.bridges.hubs:
+            raise PairingError(f"this bridge no longer serves {record.url}",
+                               state="wrong_hub")
+        key = (link.link_id, name)
+        now = self.oauth._clock()
+        with self._lock:
+            seen = self._pair_checked.get(key)
+        if (seen is not None and now - seen[0] < PAIR_RECHECK
+                and seen[1] == record.transcript and record.generation <= seen[2]):
+            return seen[3], seen[4]
+        resolution = pairing.resolve(
+            name, self.oauth.pair_base(link, record.url), store=held,
+            connect=self.oauth.connect, now=now)
+        config = resolution.config
+        blob = Invite(url=config.url, workspace=config.workspace, token=config.token,
+                      key=config.key, write_key=config.write_key).encode()
+        note = {"name": name, "generation": resolution.generation,
+                "state": resolution.state, "warnings": list(resolution.warnings)}
+        standing = {**note, "warnings": [w for w in note["warnings"]
+                                         if w not in resolution.move_warnings]}
+        with self._lock:
+            self._pair_checked[key] = (now, record.transcript, resolution.generation,
+                                       blob, standing)
+            self._pair_checked.move_to_end(key)
+            while len(self._pair_checked) > self.max_rooms:
+                self._pair_checked.popitem(last=False)
+        return blob, note
+
+    def _open_pair(self, request_id: Any, name: str,
+                   link: Link | None) -> tuple[Any, ...] | dict[str, Any]:
+        """(invite, note) for a pair of this sign-in, or the refusal to send."""
+        if self.oauth is None or not self.oauth.pairing:
+            return self._pair_refused(request_id, None, PairingError(
+                f"room={pairing.handle(name)!r}: this bridge does not pair",
+                state="withheld"))
+        if link is None:
+            return self._sign_in(request_id, "A paired room belongs to a sign-in. Sign in "
+                                             "to use it.")
+        try:
+            pairing.validate_name(name)
+            return self._pair_room(link, name)
+        except PairingError as exc:
+            return self._pair_refused(request_id, link, exc)
+        except (*pairing.hub_errors(), CryptoError, OSError) as exc:
+            return self._pair_refused(request_id, link, PairingError(
+                f"the pair could not be opened ({exc.__class__.__name__})",
+                state="unreachable"))
+
+    def _pair_call(self, request_id: Any, request: dict[str, Any], params: dict[str, Any],
+                   arguments: dict[str, Any], name: str, session: dict[str, Any] | None,
+                   headers: Any, link: Link | None) -> dict[str, Any]:
+        opened = self._open_pair(request_id, name, link)
+        if isinstance(opened, dict):
+            return opened
+        blob, note = opened
+        bridge, lock = self.bridges.get(blob, link.link_id)
+        with lock:
+            _name_hosted_agent(bridge, _client_of(session, headers))
+            bridge._front_pair_note = note
+            try:
+                response = handle_request(bridge, {**request, "params": {
+                    **params, "arguments": arguments}})
+            finally:
+                bridge._front_pair_note = None
+        if _says_retired(response):
+            # The room's own word that it was retired: resolve again next call.
+            with self._lock:
+                self._pair_checked.pop((link.link_id, name), None)
+        return response
+
+    def _join_pair(self, request_id: Any, name: str, session: dict[str, Any] | None,
+                   headers: Any, link: Link | None) -> dict[str, Any]:
+        opened = self._open_pair(request_id, name, link)
+        if isinstance(opened, dict):
+            return opened
+        blob, note = opened
+        bridge, lock = self.bridges.get(blob, link.link_id)
+        room = pairing.handle(name)
+        with lock:
+            _name_hosted_agent(bridge, _client_of(session, headers))
+            payload = {
+                "joined": True, "room": room, "workspace": bridge.config.workspace,
+                "hub": bridge.config.url, "encrypted": bridge.client.encrypted,
+                "key_from": "your pair", "you_appear_as": bridge.identity.name,
+                "pair": note,
+                "next": ("Every tool now acts in this pair's work room; say on channel "
+                         "'pair' reaches the other side." if session is not None else
+                         f"Other tool calls reach this room with room='{room}'."),
+            }
+            notice = _hosted_notice(bridge)
+        if session is not None:
+            with self._lock:
+                session["room"] = room  # the handle, so every call resolves it again
+        result = _tool_result(payload)
+        if notice:
+            result["content"].append({"type": "text", "text": notice})
+        return _response(request_id, result)
+
     def _linked_keys(self, request_id: Any, link: Link | None) -> dict[str, Any]:
         if link is None:
             return self._sign_in(request_id, "Sign in to link your Switchboard keys.")
@@ -4456,6 +4603,7 @@ class HostedFront:
             "key_ids": link.keyring.key_ids(),
             "rooms": link.keyring.room_names(),
             "hubs_with_token": sorted(link.keyring.tokens),
+            **({"pairs": self._pair_names(link)} if self.oauth.pairing else {}),
             "linked_at": datetime.fromtimestamp(link.created, timezone.utc).isoformat(),
             "next": "join_room(name=...) opens one of these rooms, and an invite made "
                     "with `switchboard invite --no-key` has its key filled in from these. "
@@ -4466,8 +4614,10 @@ class HostedFront:
         if link is None:
             return _response(request_id, _tool_result({
                 "unlinked": False, "detail": "Not signed in, so there are no linked keys."}))
-        self.oauth.store.revoke_link(link.link_id)
+        self.oauth.end_link(link)
         with self._lock:
+            for key in [k for k in self._pair_checked if k[0] == link.link_id]:
+                del self._pair_checked[key]
             for handle in [h for h, r in self._rooms.items() if r[2] == link.link_id]:
                 blob, _, owner = self._rooms.pop(handle)
                 self._handles.pop(_room_digest(blob, owner), None)
@@ -4512,6 +4662,24 @@ class HostedFront:
         blob = arguments.get("invite")
         name = arguments.get("name")
         seed = link.link_id if link is not None else None
+        given = [v.strip() for v in (blob, name) if isinstance(v, str)]
+        if any(pairing.looks_like_code(v) or pairing.looks_like_secret(v) for v in given):
+            # Refused without echoing it back.
+            return _response(request_id, _tool_result({
+                "joined": False, "state": "pairing_code_in_conversation",
+                "error": "That is a pairing code or pair secret, which does not belong in "
+                         "a conversation: treat it as disclosed. A new code goes on the "
+                         "sign-in page.",
+            }, is_error=True))
+        # With pairing off, a linked room may carry such a name and is joined
+        # as any other. With it on, `pair:` never means a linked room.
+        if (not blob) and isinstance(name, str) \
+                and pairing.parse_handle(name.strip()) is not None \
+                and (self.oauth is None or self.oauth.pairing
+                     or (link is not None
+                         and " ".join(name.split()) not in link.keyring.room_names())):
+            return self._join_pair(request_id, pairing.parse_handle(name.strip()), session,
+                                   headers, link)
         if (not isinstance(blob, str) or not blob.strip()) and isinstance(name, str) \
                 and name.strip() and self.oauth is not None:
             if link is None:
@@ -4561,14 +4729,7 @@ class HostedFront:
                 seed: str | None, session: dict[str, Any] | None, headers: Any,
                 key_from: str) -> dict[str, Any]:
         handle = self._handle_for(blob, seed)
-        client = (session or {}).get("client")
-        if client is None:
-            # No session to remember the app by: the User-Agent is the next
-            # best way to tell ChatGPT from anything else. Only an app this
-            # bridge recognises is named from it — a roster full of
-            # "python-httpx" and "curl" would tell nobody anything.
-            agent = {"name": (headers.get("User-Agent") or "").split("/")[0].strip()}
-            client = agent if _client_label(agent) in set(_KNOWN_CLIENTS.values()) else None
+        client = _client_of(session, headers)
         with lock:
             _name_hosted_agent(bridge, client)
             payload = {
@@ -4592,6 +4753,30 @@ class HostedFront:
         if notice:
             result["content"].append({"type": "text", "text": notice})
         return _response(request_id, result)
+
+
+def _client_of(session: dict[str, Any] | None, headers: Any) -> Any:
+    """The app a request comes from, as far as it can be told."""
+    client = (session or {}).get("client")
+    if client is None:
+        # No session to remember the app by: the User-Agent is the next best
+        # way to tell ChatGPT from anything else. Only an app this bridge
+        # recognises is named from it — a roster full of "python-httpx" and
+        # "curl" would tell nobody anything.
+        agent = {"name": (headers.get("User-Agent") or "").split("/")[0].strip()}
+        client = agent if _client_label(agent) in set(_KNOWN_CLIENTS.values()) else None
+    return client
+
+
+def _says_retired(response: dict[str, Any] | None) -> bool:
+    """Whether a result read a pair's *moved* or *ended* note."""
+    try:
+        payload = json.loads(response["result"]["content"][0]["text"])
+        messages = payload["messages"]
+        tags = {pairing.message_tag(m) for m in messages if isinstance(m, dict)}
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
+    return bool(tags & {pairing.TAG_MOVED, pairing.TAG_ENDED})
 
 
 class _Refused(Exception):
@@ -4947,6 +5132,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="the HTTPS address this bridge is reached at, for the links it prints "
              "and the verification link it puts on the roster")
     parser.add_argument(
+        "--pairing", action="store_true",
+        default=(os.environ.get("SWITCHBOARD_BRIDGE_PAIRING") or "").strip().lower()
+        in ("1", "true", "yes", "on"),
+        help="with --store: let the sign-in page pair with a machine's `pair start` code "
+             "(default off, or $SWITCHBOARD_BRIDGE_PAIRING=1). This bridge then holds "
+             "pair secrets, sealed under each sign-in")
+    parser.add_argument(
         "--store", default=os.environ.get("SWITCHBOARD_BRIDGE_STORE") or None,
         help="with --hosted: a SQLite file for sign-ins, which lets people link their "
              "keys so a key-less invite is enough (default $SWITCHBOARD_BRIDGE_STORE; "
@@ -4985,6 +5177,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                 parser.error("--store needs $SWITCHBOARD_BRIDGE_SEAL_KEY (32 random "
                              "bytes, hex or base64url). Not a flag, so it stays out of "
                              "process listings")
+        if args.pairing and not args.store:
+            parser.error("--pairing needs --store: a pair is kept with a sign-in")
         return args
     if args.store:
         parser.error("--store is for --hosted")
@@ -5051,12 +5245,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.store:
             oauth = OAuthServer(
                 LinkStore(args.store, args.seal_key), args.public_url, args.seal_key,
-                operator=args.operator, hubs=bridges.hubs,
+                operator=args.operator, hubs=bridges.hubs, pairing=args.pairing,
                 redirect_hosts=tuple(args.redirect_hosts or DEFAULT_REDIRECT_HOSTS))
         log(f"hosted bridge, operator={args.operator!r}, "
             f"commit={build_info()['commit'] or 'unknown (not an image build)'}, "
             f"hubs={sorted(bridges.hubs)}, "
-            + (f"sign-in on, returning to {sorted(oauth.redirect_hosts)}" if oauth
+            + (f"sign-in on, pairing {'on' if oauth.pairing else 'off'}, "
+               f"returning to {sorted(oauth.redirect_hosts)}" if oauth
                else "sign-in off"))
         try:
             serve_http(make_hosted_server(bridges, args.host, args.port,

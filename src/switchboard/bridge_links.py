@@ -33,11 +33,19 @@ the rooms the pasted invites named, so they can be joined by name.
 What this does not change is the trust model of any hosted integration:
 while a request is being served, the bridge has the token and the seal key,
 so it can open the keyring and act with it. That is the service.
+
+**Pairs** (with `--pairing`; see bridge_pairs.py). A pair record changes as it
+is used, and a request holds one token, so records are not in the keyring.
+Each sign-in carries a random data key inside its sealed payload — so it is
+sealed under each of its tokens — and its records are sealed under that key in
+their own table. A trigger deletes them with the link's last token, whichever
+release deletes it.
 """
 
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import html
@@ -48,6 +56,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -58,8 +67,11 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from . import pairing
+from .bridge_pairs import LinkPairs, MemoryPairs, PairingSignIns, base_config
 from .crypto import CryptoError, _decode_key
 from .invite import Invite, InviteError
+from .pairing import PairingError, PairRecord
 from .rooms import DEFAULT_KEY_ID, env_var_for, lobby_token, write_key_env_var_for
 
 #: The one scope: use the keys you linked.
@@ -119,8 +131,10 @@ def _lookup(token: str) -> str:
 
 #: `SWITCHBOARD_KEY_<ID>=...` and friends, as an environment or `.env` holds
 #: them, with or without `export` and quotes.
+#: The value is group 3, and None where it is empty.
 ENV_LINE = re.compile(
-    r"""^\s*(?:export\s+)?(SWITCHBOARD_[A-Z0-9_]+)\s*=\s*(["']?)([^"'\s]*)\2\s*$""")
+    r"""^\s*(?:export\s+)?(SWITCHBOARD_[A-Z0-9_]+)\s*=\s*"""
+    r"""(?:(["']?)([^"'\s]+)\2\s*|(["'])\4\s*)?$""")
 #: `SWITCHBOARD_KEY_*` names that are settings, not keys.
 _NOT_KEYS = {"SWITCHBOARD_KEY_EPOCH_PERIOD"}
 LOBBY = "lobby"
@@ -160,6 +174,9 @@ class Keyring:
     keys: dict[str, dict[str, str]] = field(default_factory=dict)
     tokens: dict[str, str] = field(default_factory=dict)
     rooms: list[dict[str, str]] = field(default_factory=list)
+    #: The bridge pairs, so `pair:` names mean a pair and no room is filed
+    #: under one. Only matters while filing; not stored.
+    reserve_pairs: bool = field(default=False, compare=False)
 
     def to_json(self) -> dict[str, Any]:
         return {"keys": self.keys, "tokens": self.tokens, "rooms": self.rooms}
@@ -172,7 +189,8 @@ class Keyring:
 
     @classmethod
     def from_text(cls, text: str, hubs: frozenset[str] | None = None,
-                  prove: Callable[[Invite], str | None] | None = None) -> Keyring:
+                  prove: Callable[[Invite], str | None] | None = None,
+                  allow_empty: bool = False, reserve_pairs: bool = False) -> Keyring:
         """Everything linkable in what a person pasted.
 
         Three shapes, mixed freely, because people hold keys in different
@@ -185,7 +203,7 @@ class Keyring:
         key it would be filed under passes its proof-of-room. `prove` checks
         that against the hub, and returns why not.
         """
-        ring = cls()
+        ring = cls(reserve_pairs=reserve_pairs)
         env: dict[str, str] = {}
         leftovers: list[str] = []
         pasted: list[Invite] = []
@@ -195,7 +213,7 @@ class Keyring:
                 pasted.append(Invite.decode(blob))
             match = ENV_LINE.match(line)
             if match and not invites:
-                env[match.group(1)] = match.group(3)
+                env[match.group(1)] = match.group(3) or ""
             elif not invites:
                 leftovers.extend(line.split())
         # Invites that say which key they mean go first, so that one which
@@ -214,7 +232,7 @@ class Keyring:
                 raise InviteError(
                     "some of what you pasted is not an invite, a SWITCHBOARD_... line or "
                     "a key. Paste one of those per line.")
-        if not ring.keys:
+        if not ring.keys and not (allow_empty and not pasted and not leftovers):
             raise InviteError("nothing to link: paste an invite (swb1_...), your "
                               "SWITCHBOARD_KEY lines, or the key itself")
         for room in ring.rooms:
@@ -270,8 +288,13 @@ class Keyring:
             return
         taken = {r["name"] for r in self.rooms} | {LOBBY}
         base = " ".join(name.split())[:60] or workspace[:24]
+        # A prefix that means something else is rewritten: a suffix would not
+        # remove it.
+        reserved = (LOBBY + ":",) + ((pairing.HANDLE_PREFIX,) if self.reserve_pairs else ())
+        if base.startswith(reserved):
+            base = base.replace(":", " -", 1)
         name, n = base, 2
-        while name in taken or name.startswith(LOBBY + ":"):
+        while name in taken:
             name, n = f"{base} ({n})", n + 1
         self.rooms.append({"name": name, "url": url, "workspace": workspace,
                            "workspace_token": workspace_token, "key_id": key_id})
@@ -388,6 +411,9 @@ class Link:
     client_id: str
     keyring: Keyring
     created: float
+    #: What this sign-in's pair records are sealed under; None for a sign-in
+    #: made before there were any.
+    data_key: bytes | None = field(default=None, repr=False)
 
 
 # -- the store ---------------------------------------------------------------
@@ -404,6 +430,18 @@ CREATE TABLE IF NOT EXISTS tokens (
     spent_at REAL
 );
 CREATE INDEX IF NOT EXISTS tokens_link ON tokens(link_id);
+CREATE TABLE IF NOT EXISTS pair_records (
+    link_id TEXT NOT NULL,
+    slot BLOB NOT NULL,          -- HMAC of the name: nothing in the clear
+    sealed BLOB NOT NULL,
+    PRIMARY KEY (link_id, slot)
+);
+-- In the database rather than in this code, so that records die with their
+-- link even under a release that has never heard of them.
+CREATE TRIGGER IF NOT EXISTS pair_records_die_with_link
+AFTER DELETE ON tokens
+WHEN NOT EXISTS (SELECT 1 FROM tokens WHERE link_id = OLD.link_id)
+BEGIN DELETE FROM pair_records WHERE link_id = OLD.link_id; END;
 """
 
 
@@ -416,13 +454,30 @@ class LinkStore:
             raise ValueError("the seal key must be at least 32 bytes")
         self._seal_key = seal_key
         self._clock = clock
-        self._lock = threading.Lock()
+        #: Reentrant: a `transaction()` holds it across the reads inside.
+        self._lock = threading.RLock()
         self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+        self._db.execute("PRAGMA secure_delete = ON")
         self._db.executescript(_SCHEMA)
 
     def close(self) -> None:
         with self._lock:
             self._db.close()
+
+    @contextlib.contextmanager
+    def transaction(self) -> Iterator[None]:
+        """This store's lock and a write transaction; joins one already open."""
+        with self._lock:
+            if self._db.in_transaction:
+                yield
+                return
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
 
     # -- sealing --
 
@@ -463,21 +518,47 @@ class LinkStore:
                  self._seal(token, kind, payload), now + ttl))
         return access, refresh
 
-    def issue(self, client_id: str, keyring: Keyring) -> tuple[str, str, str]:
-        """A new link holding `keyring`. Returns (link_id, access, refresh)."""
+    def issue(self, client_id: str, keyring: Keyring,
+              pairs: list[dict[str, Any]] | None = None) -> tuple[str, str, str]:
+        """A new link holding `keyring`, and `pairs` (records as JSON) if the
+        sign-in made any. Returns (link_id, access, refresh)."""
         now = self._clock()
+        data_key = secrets.token_bytes(32)
         payload = {"link_id": secrets.token_urlsafe(16), "client_id": client_id,
-                   "created": now, "keyring": keyring.to_json()}
+                   "created": now, "keyring": keyring.to_json(), "dk": _b64e(data_key)}
         with self._lock:
             self._purge(now)
-            self._db.execute("BEGIN")
-            try:
+            with self.transaction():
                 access, refresh = self._insert_pair(payload, now)
-                self._db.execute("COMMIT")
-            except BaseException:
-                self._db.execute("ROLLBACK")
-                raise
+                held = LinkPairs(self, payload["link_id"], data_key)
+                for record in pairs or []:
+                    held.save(PairRecord.from_json(record, origin="the new pair"))
         return payload["link_id"], access, refresh
+
+    def open_token(self, token: str) -> Link | None:
+        """The link behind any token that still opens one."""
+        with self._lock:
+            row = self._db.execute("SELECT kind, sealed FROM tokens WHERE lookup = ?",
+                                   (_lookup(token),)).fetchone()
+        if row is None:
+            return None
+        kind = "access" if row[0] == "access" else "refresh"
+        payload = self._open(token, kind, row[1])
+        return _link(payload) if payload else None
+
+    def end(self, link: Link) -> list[PairRecord]:
+        """Delete the link, and hand back the pair records it held."""
+        records: list[PairRecord] = []
+        with self.transaction():
+            if link.data_key is not None:
+                held = LinkPairs(self, link.link_id, link.data_key)
+                for name in held.names():
+                    with contextlib.suppress(PairingError):
+                        record = held.get(name)
+                        if record is not None:
+                            records.append(record)
+            self._db.execute("DELETE FROM tokens WHERE link_id = ?", (link.link_id,))
+        return records
 
     def open_access(self, token: str) -> Link | None:
         """The link behind an access token, or None for anything else."""
@@ -550,7 +631,8 @@ class LinkStore:
 def _link(payload: dict[str, Any]) -> Link:
     return Link(link_id=payload["link_id"], client_id=payload["client_id"],
                 keyring=Keyring.from_json(payload.get("keyring")),
-                created=float(payload.get("created") or 0))
+                created=float(payload.get("created") or 0),
+                data_key=_b64d(payload["dk"]) if payload.get("dk") else None)
 
 
 # -- the authorization server ------------------------------------------------
@@ -600,7 +682,12 @@ class OAuthServer:
     def __init__(self, store: LinkStore, issuer: str, seal_key: bytes, *,
                  operator: str = "", hubs: frozenset[str] | None = None,
                  redirect_hosts: tuple[str, ...] = DEFAULT_REDIRECT_HOSTS,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 pairing: bool = False) -> None:
+        #: Whether the sign-in page takes a pairing code (`--pairing`).
+        self.pairing = pairing
+        #: How a pairing reaches the hub; set by the front door, as `prove` is.
+        self.connect: Any = None
         #: How a pasted keyless invite is checked against its hub. Set by the
         #: front door that serves this sign-in; without it such a room is refused.
         self.prove: Callable[[Invite], str | None] | None = None
@@ -614,6 +701,7 @@ class OAuthServer:
                               info=b"switchboard/bridge-oauth/v1").derive(b"client")
         self._lock = threading.Lock()
         self._codes: dict[str, dict[str, Any]] = {}
+        self.pairings = PairingSignIns(self)
 
     @property
     def resource_metadata_url(self) -> str:
@@ -672,7 +760,11 @@ class OAuthServer:
         if path == REVOKE_PATH and method == "POST":
             token = _form(body).get("token")
             if token:
-                self.store.revoke(token)
+                link = self.store.open_token(token)
+                if link is not None:
+                    self.end_link(link)
+                else:
+                    self.store.revoke(token)
             return Reply(200)
         if path in (REGISTER_PATH, AUTHORIZE_PATH, TOKEN_PATH, REVOKE_PATH):
             return _json(405, {"error": "method not allowed"})
@@ -784,6 +876,17 @@ class OAuthServer:
         operator = html.escape(self.operator)
         signed = html.escape(self._sign({"t": "authorize", **request}))
         problem = f'<p class="error">{html.escape(error)}</p>' if error else ""
+        pair_field = f"""
+<label for="pairing_code">Pairing code (optional)</label>
+<p>Paste only a code <strong>you</strong> just made with <code>switchboard pair
+start</code> on your own machine. A code somebody sent you pairs {name} with
+<strong>them</strong>: they read what it writes there, and what they write reaches it.
+Continue only if you started this sign-in from your own app just now. With a code, the
+keys above may be left empty. The bridge's operator can read everything said over the
+pair, and any shared room you offer over it.</p>
+<textarea id="pairing_code" name="pairing_code" rows="3" autocomplete="off"
+ spellcheck="false"></textarea>""" if self.pairing else ""
+        required = "" if self.pairing else " required"
         body = f"""
 <p><strong>{name}</strong> (returning to <strong>{host}</strong>) wants to use your
 Switchboard keys through this bridge.</p>
@@ -802,20 +905,41 @@ of the bridge's database opens nothing, and a sign-in unused for 90 days is dele
 <code>switchboard invite</code>; the <code>SWITCHBOARD_KEY</code> lines from your
 environment (<code>SWITCHBOARD_KEY_&lt;ID&gt;</code>, <code>SWITCHBOARD_WRITE_KEY</code> and
 <code>SWITCHBOARD_TOKEN</code> too); or the key on its own.</label>
-<textarea id="invites" name="invites" rows="6" required autocomplete="off"
+<textarea id="invites" name="invites" rows="6"{required} autocomplete="off"
  spellcheck="false"
- placeholder="swb1_...&#10;SWITCHBOARD_KEY=...&#10;SWITCHBOARD_KEY_OPS=..."></textarea>
+ placeholder="swb1_...&#10;SWITCHBOARD_KEY=...&#10;SWITCHBOARD_KEY_OPS=..."></textarea>{pair_field}
 <p>Afterwards, {name} can join each key's lobby and the rooms your invites named, by
 name. For other rooms, give it <code>switchboard invite --no-key</code>: the invite names
 the room, and the bridge supplies the key, so the conversation never holds it.</p>
-<button type="submit" name="action" value="link">Link keys</button>
+<button type="submit" name="action" value="link">{"Link" if self.pairing else "Link keys"}</button>
 <button type="submit" name="action" value="deny" formnovalidate class="quiet">Cancel</button>
 </form>"""
-        origin = urlsplit(request["redirect_uri"])
         return self._page(status, "Link your Switchboard keys", body,
-                          form_action=f"'self' {origin.scheme}://{origin.netloc}")
+                          form_action=self._form_action(request))
+
+    @staticmethod
+    def _form_action(request: dict[str, Any]) -> str:
+        origin = urlsplit(request["redirect_uri"])
+        return f"'self' {origin.scheme}://{origin.netloc}"
+
+    def _issue_code(self, request: dict[str, Any], keyring: Keyring,
+                    pairs: list[dict[str, Any]] | None = None) -> tuple[str, Reply]:
+        code = secrets.token_urlsafe(32)
+        now = self._clock()
+        with self._lock:
+            for stale in [c for c, v in self._codes.items() if v["exp"] < now]:
+                del self._codes[stale]
+            self._codes[code] = {**request, "keyring": keyring, "pairs": pairs or [],
+                                 "exp": now + CODE_SECONDS}
+        return code, self._send_back(request["redirect_uri"], request["state"],
+                                     {"code": code})
+
+    def _code_deadline(self) -> float:
+        return self._clock() + CODE_SECONDS
 
     def _authorize_submit(self, form: dict[str, str]) -> Reply:
+        if self.pairing and "pending" in form:
+            return self.pairings.step(form)
         request = self._unsign(form.get("request", ""))
         if request is None or request.get("t") != "authorize" or \
                 request.get("exp", 0) < self._clock():
@@ -825,18 +949,19 @@ the room, and the bridge supplies the key, so the conversation never holds it.</
         if form.get("action") == "deny":
             return self._send_back(request["redirect_uri"], request["state"],
                                    {"error": "access_denied"})
+        if form.get("pairing_code", "").strip():
+            if not self.pairing:
+                return self._form_page(
+                    {k: v for k, v in request.items() if k != "t"},
+                    "This bridge does not pair.", 400)
+            return self.pairings.begin(request, form)
         try:
-            keyring = Keyring.from_text(form.get("invites", ""), self.hubs, self.prove)
+            keyring = Keyring.from_text(form.get("invites", ""), self.hubs, self.prove,
+                                        reserve_pairs=self.pairing)
         except InviteError as exc:
             return self._form_page({k: v for k, v in request.items() if k != "t"},
                                    str(exc), 400)
-        code = secrets.token_urlsafe(32)
-        now = self._clock()
-        with self._lock:
-            for stale in [c for c, v in self._codes.items() if v["exp"] < now]:
-                del self._codes[stale]
-            self._codes[code] = {**request, "keyring": keyring, "exp": now + CODE_SECONDS}
-        return self._send_back(request["redirect_uri"], request["state"], {"code": code})
+        return self._issue_code(request, keyring)[1]
 
     def _send_back(self, redirect: str, state: str, params: dict[str, str]) -> Reply:
         query = {**params, "iss": self.issuer}
@@ -867,7 +992,10 @@ the room, and the bridge supplies the key, so the conversation never holds it.</
             resource = form.get("resource", "")
             if resource and resource.rstrip("/") not in (self.issuer, self.issuer + "/mcp"):
                 return _oauth_error("invalid_target", "tokens are for this server only")
-            _, access, refresh = self.store.issue(client_id, code["keyring"])
+            _, access, refresh = self.store.issue(client_id, code["keyring"],
+                                                  code.get("pairs"))
+            if code.get("pairs"):
+                self._announce_pairs(access)
         elif grant == "refresh_token":
             try:
                 _, access, refresh = self.store.refresh(form.get("refresh_token", ""),
@@ -879,6 +1007,42 @@ the room, and the bridge supplies the key, so the conversation never holds it.</
         return _json(200, {"access_token": access, "token_type": "Bearer",
                            "expires_in": ACCESS_SECONDS, "refresh_token": refresh,
                            "scope": SCOPE}, {"Pragma": "no-cache"})
+
+    # -- pairs --
+
+    def pairs_of(self, link: Link) -> LinkPairs | None:
+        if link.data_key is None:
+            return None
+        return LinkPairs(self.store, link.link_id, link.data_key)
+
+    def pair_base(self, link: Link, url: str) -> Any:
+        return base_config(url, link.keyring.tokens.get(hub_key(url)))
+
+    def _announce_pairs(self, access: str) -> None:
+        """Leave this side's record in each new pair's room, now that the person
+        has continued. Best effort: the first use of the pair writes it too."""
+        link = self.store.open_access(access)
+        held = self.pairs_of(link) if link is not None else None
+        if held is None:
+            return
+        for name in held.names():
+            with contextlib.suppress(*pairing.hub_errors(), PairingError, CryptoError,
+                                     OSError):
+                record = held.get(name)
+                if record is not None:
+                    pairing.resolve(name, self.pair_base(link, record.url), store=held,
+                                    connect=self.connect, now=self._clock())
+
+    def end_link(self, link: Link) -> None:
+        """Delete a sign-in, then tell each of its pairs it ended."""
+        records = self.store.end(link)
+        for record in records:
+            gone = MemoryPairs()
+            gone.save(record)
+            with contextlib.suppress(*pairing.hub_errors(), PairingError, CryptoError,
+                                     OSError):
+                pairing.forget(record.name, self.pair_base(link, record.url), store=gone,
+                               connect=self.connect, now=self._clock())
 
     # -- the page --
 
