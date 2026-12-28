@@ -89,3 +89,17 @@ def test_the_cutover_is_undone_if_the_public_address_stops_answering(
     assert [p.name for p in tmp_path.glob(".env.bak*")] == [".env.bak.bridge"]
     assert host.env_file.read_bytes().startswith(b"SEAL=secret\n")
     assert (b"BRIDGE_IMAGE" in host.env_file.read_bytes()) is public_ok
+
+
+def test_the_public_check_names_itself(monkeypatch):
+    seen = []
+
+    def urlopen(request, timeout):
+        seen.append(request.get_header("User-agent"))
+        raise OSError
+
+    monkeypatch.setattr(bridge_deploy.urllib.request, "urlopen", urlopen)
+    host = bridge_deploy.Host.__new__(bridge_deploy.Host)
+    host.container = {"Config": {"Env": ["SWITCHBOARD_BRIDGE_URL=https://bridge.example"]}}
+    assert host.public_commit() == (False, None)
+    assert seen == ["switchboard-bridge-deploy"]

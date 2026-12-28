@@ -178,8 +178,12 @@ class Host:
             return False, None
         address = (url.rstrip("/")
                    + f"/.well-known/switchboard-bridge?t={time.monotonic_ns()}")
+        # Named: a front proxy can refuse Python's default, and a refused check
+        # is a skipped one.
+        request = urllib.request.Request(
+            address, headers={"User-Agent": "switchboard-bridge-deploy"})
         try:
-            with urllib.request.urlopen(address, timeout=15) as reply:
+            with urllib.request.urlopen(request, timeout=15) as reply:
                 return True, json.load(reply).get("commit")
         except (OSError, ValueError, AttributeError):
             return False, None
