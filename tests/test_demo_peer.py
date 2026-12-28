@@ -14,6 +14,7 @@ import pytest
 
 from switchboard.client import LeaseHeld
 from switchboard.crypto import generate_key
+from switchboard.invite import PROBE_SENTINEL, Invite
 from switchboard.testing import hub as make_hub
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -121,3 +122,17 @@ def test_a_dropped_connection_is_retried_not_fatal():
 
     demo.run(Flaky(), lambda: len(ticks) >= 3, sleep=sleeps.append, retry_seconds=1)
     assert len(ticks) == 3 and sleeps == [1, 1]
+
+
+def test_it_keeps_the_demo_invites_proof_alive(room):
+    """The reviewers' key-less invite stops opening once its proof expires."""
+    probe = "coord/join-probe/demo"
+    room.client("minter").board_set(probe, PROBE_SENTINEL, ttl=24 * 3600)
+    blob = Invite(url=room.url, workspace="demo-room", key=room.key, probe=probe)
+    now = {"t": 0.0}
+    peer = demo.DemoPeer(room.client_class().from_invite(blob), clock=lambda: now["t"])
+    for _ in range(3):
+        room.advance(23 * 3600)
+        now["t"] += 23 * 3600
+        peer.tick(wait=0)
+    assert room.client("reviewer").board_get(probe) == PROBE_SENTINEL

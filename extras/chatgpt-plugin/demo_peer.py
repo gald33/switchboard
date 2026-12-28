@@ -33,6 +33,7 @@ import httpx
 
 from switchboard import rendezvous
 from switchboard.client import Client, SwitchboardError
+from switchboard.invite import PROBE_SENTINEL
 
 #: What a pass can fail with and still be worth retrying: the hub said no, or
 #: the network did. A dropped connection ("Server disconnected without sending
@@ -88,6 +89,12 @@ class DemoPeer:
         except SwitchboardError as exc:
             _log(f"claim: {exc}")          # someone else holds it; that's fine too
         self.client.board_set(PLAN_KEY, PLAN, ttl=24 * 3600)
+        # The reviewers' key-less invite names no key, so the bridge opens it
+        # only with a key that passes its proof-of-room. That proof lasts a
+        # day and a review takes longer.
+        invite = getattr(self.client, "invite", None)
+        if invite is not None and invite.probe:
+            self.client.board_set(invite.probe, PROBE_SENTINEL, ttl=24 * 3600)
         self.client.post("general", f"{NAME}: still here, working on {RESOURCE}. "
                                     "DM me and I'll answer.")
         self._last_refresh = self._clock()

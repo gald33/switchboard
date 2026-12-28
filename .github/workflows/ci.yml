@@ -241,8 +241,9 @@ jobs:
           import base64, hashlib, html, json, re, secrets
           from urllib.parse import parse_qs, urlencode, urlsplit
           import httpx
+          from switchboard import Client
           from switchboard.crypto import generate_key
-          from switchboard.invite import Invite
+          from switchboard.invite import PROBE_SENTINEL, Invite
           base = "http://127.0.0.1:8788"
           hub = "http://127.0.0.1:8787"
           full = Invite(url=hub, workspace="ci-bridge", token="ci", key=generate_key(),
@@ -286,7 +287,12 @@ jobs:
               "resource": base}).json()["access_token"]
           # Signed in, a key-less invite opens the room with the linked key, and then
           # tools name no room at all.
-          keyless = Invite(url=hub, workspace="ci-bridge", note="").encode()
+          # With the proof-of-room `switchboard invite --no-key` leaves: an
+          # invite that names no key is opened only by a key that passes it.
+          probe = "coord/join-probe/ci"
+          with Client.from_invite(full) as inviter:
+              inviter.board_set(probe, PROBE_SENTINEL, ttl=600)
+          keyless = Invite(url=hub, workspace="ci-bridge", note="", probe=probe).encode()
           joined = rpc("tools/call", session, token, name="join_room", arguments={"invite": keyless})
           assert not joined["isError"], joined
           assert json.loads(joined["content"][0]["text"])["key_from"] == "your linked keys", joined
