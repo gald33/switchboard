@@ -7,6 +7,8 @@ The running container says which compose files and directory it was started
 from, and those are used as they are. The one thing changed is BRIDGE_IMAGE in
 that directory's `.env`. Everything that can be checked is checked before that;
 anything that fails after it puts the old `.env` back and restarts the old image.
+A cancelled job gives that only a few seconds before the runner kills it, so
+`.env` is put back first.
 
 This runs where the logs are public, so it never prints a value from `.env`,
 the compose configuration or the container's environment, only their names.
@@ -89,7 +91,8 @@ def as_env(pairs: list[str] | None) -> dict[str, str]:
 def run(args: list[str], *, env: dict | None = None, what: str = "") -> str:
     """Run a command. Its output is returned, never printed: compose and docker
     can quote `.env` in an error."""
-    done = subprocess.run(args, capture_output=True, text=True, env=env, timeout=600)
+    done = subprocess.run(args, capture_output=True, text=True, env=env, timeout=600,
+                          start_new_session=True)
     if done.returncode != 0:
         raise Refused(f"{what or args[0]} failed (exit {done.returncode}; its output is "
                       "withheld, run it on the host to see it)")
@@ -163,6 +166,24 @@ class Host:
         except (OSError, ValueError, KeyError, IndexError, TypeError, Refused):
             return None
 
+    def config_hash(self) -> str:
+        """Compose's digest of the whole service: ports and networks too."""
+        return self.compose("config", "--hash", SERVICE).split()[-1]
+
+    def public_commit(self) -> tuple[bool, str | None]:
+        """Whether the bridge answers at its public address, and the commit it
+        reports there."""
+        url = as_env(self.container["Config"]["Env"]).get("SWITCHBOARD_BRIDGE_URL", "")
+        if not url.startswith(("https://", "http://")):
+            return False, None
+        address = (url.rstrip("/")
+                   + f"/.well-known/switchboard-bridge?t={time.monotonic_ns()}")
+        try:
+            with urllib.request.urlopen(address, timeout=15) as reply:
+                return True, json.load(reply).get("commit")
+        except (OSError, ValueError, AttributeError):
+            return False, None
+
     def up(self) -> None:
         self.compose("up", "-d", "--no-deps", "--no-build", "--pull", "never", SERVICE)
 
@@ -181,6 +202,8 @@ def preflight(host: Host, target: str) -> tuple[dict, str, str]:
     if before is None:
         raise Refused("the running bridge does not answer /health and /.well-known")
 
+    labels = host.container["Config"]["Labels"]
+    created_from = labels.get("com.docker.compose.config-hash")
     config, service = host.config()
     if host.image(service["image"])["Id"] != old_id:
         raise Refused("the compose files and .env name a different image from the one "
@@ -197,6 +220,13 @@ def preflight(host: Host, target: str) -> tuple[dict, str, str]:
               for v in service.get("volumes") or [] if v.get("type") == "volume"}
     if "/data" not in wanted or mounted != wanted:
         raise Refused("the compose files would not mount the running bridge's /data volume")
+    # Last of these checks: the ones above say more about what differs.
+    if host.config_hash() != created_from:
+        raise Refused(
+            "the running container was not created from the compose files and .env "
+            "as they are (config hash differs: ports, networks or another setting, or "
+            "a newer Compose). On the host, run `docker compose --profile bridge up -d "
+            "bridge` there, check the bridge, then run this again")
 
     _, pinned = host.config(image=target)
     changed = dict(service.get("environment") or {}, SWITCHBOARD_BUILD_IMAGE=target)
@@ -248,10 +278,16 @@ def deploy(host: Host, target: str, commit: str) -> None:
     if built != commit:
         raise Refused(f"the pinned image was built from {built!r}, not {commit}")
 
+    public, _ = host.public_commit()
+    if not public:
+        say("::warning::the public address does not answer from this host, so it "
+            "cannot be checked after the cutover")
+
     original = host.env_file.read_bytes()
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    backup = host.directory / f".env.bak.bridge-{stamp}"
-    with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+    # One name, overwritten each time: .env holds secrets, so copies must not pile up.
+    backup = host.directory / ".env.bak.bridge"
+    with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as out:
+        os.fchmod(out.fileno(), 0o600)
         out.write(original)
     say(f"Backed up .env to {backup.name}. Previous image: {old_reference}")
     store = as_env(host.container["Config"]["Env"]).get("SWITCHBOARD_BRIDGE_STORE")
@@ -267,7 +303,13 @@ def deploy(host: Host, target: str, commit: str) -> None:
         why = healthy(host, new["Id"], {"commit": commit, "image": target, **kept(before)})
         if why:
             raise Refused(f"the new bridge is not right: {why}")
+        if public and not public_healthy(host, commit):
+            raise Refused("the public address answered before the cutover and does not "
+                          "report the new commit after it")
     except BaseException:
+        # A cancelled job signals twice. The second must not stop the way back.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         say("Rolling back.")
         host.env_file.write_bytes(original)
         try:
@@ -295,23 +337,14 @@ def roll_back(host: Host, old_id: str, old_reference: str, before: dict) -> None
         say(f"Rolled back to {old_reference}, and it answers.")
 
 
-def public_check(commit: str, about: dict | None) -> None:
-    """Ask by the public address too. A warning only: a rollback cannot mend
-    what is in front of the bridge."""
-    address = (about or {}).get("sign_in") or {}
-    url = str(address.get("metadata", "")).split("/.well-known/")[0]
-    if not url.startswith("https://"):
-        return
-    try:
-        with urllib.request.urlopen(url + "/.well-known/switchboard-bridge", timeout=15) as r:
-            seen = json.load(r).get("commit")
-    except (OSError, ValueError) as exc:
-        say(f"::warning::the public address did not answer ({type(exc).__name__})")
-        return
-    if seen != commit:
-        say("::warning::the public address does not report the deployed commit")
-    else:
-        say("The public address reports the deployed commit.")
+def public_healthy(host: Host, commit: str) -> bool:
+    deadline = time.monotonic() + HEALTH_SECONDS
+    while time.monotonic() < deadline:
+        if host.public_commit() == (True, commit):
+            say("The public address reports the deployed commit.")
+            return True
+        time.sleep(3)
+    return False
 
 
 def interrupted(*_: object) -> None:
@@ -322,9 +355,7 @@ def main(argv: list[str]) -> int:
     signal.signal(signal.SIGTERM, interrupted)
     try:
         target, commit = parse_pin(Path(argv[0]).read_text())
-        host = Host()
-        deploy(host, target, commit)
-        public_check(commit, host.about())
+        deploy(Host(), target, commit)
     except Refused as exc:
         say(f"ERROR: {exc}")
         return 1

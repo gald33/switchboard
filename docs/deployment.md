@@ -442,10 +442,10 @@ hub). Check both values against the `bridge.yml` run before approving.
 
 `deploy/bridge_deploy.py` changes only `BRIDGE_IMAGE` in the `.env` the running
 bridge was started from, and only after checking that a restart would change
-nothing else. It keeps a copy of `.env` (`.env.bak.bridge-<time>`) and of the
+nothing else. It keeps one copy of `.env` (`.env.bak.bridge`) and one of the
 sign-in database (`<store>.before-deploy`, on its volume). If the new bridge
-does not answer and describe itself as the pinned image, the old `.env` and
-image are put back. A restart drops the agents the bridge holds in memory;
+does not answer and describe itself as the pinned image, or stops answering at
+its public address, the old `.env` and image are put back. A restart drops the agents the bridge holds in memory;
 linked sign-ins stay.
 
 To go back by hand, merge the previous digest and commit into the pin file.

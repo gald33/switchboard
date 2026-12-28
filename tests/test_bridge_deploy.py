@@ -49,3 +49,43 @@ def test_the_workflow_runs_only_for_main():
     assert "pull_request" not in triggers
     assert "branches:\n      - main" in triggers
     assert "if: github.ref == 'refs/heads/main'" in text
+
+
+class _Host:
+    """Enough of a host to reach the cutover and come back."""
+
+    def __init__(self, directory):
+        self.directory, self.env_file = directory, directory / ".env"
+        self.env_file.write_bytes(b"SEAL=secret\n")
+        self.container = {"Config": {"Env": []}}
+        self.started = []
+
+    def image(self, reference):
+        return {"Id": "new", "Config": {"Env": ["SWITCHBOARD_BUILD_COMMIT=" + "c" * 40]}}
+
+    def public_commit(self):
+        return True, "b" * 40
+
+    def up(self):
+        self.started.append(self.env_file.read_bytes())
+
+
+@pytest.mark.parametrize("public_ok", [True, False])
+def test_the_cutover_is_undone_if_the_public_address_stops_answering(
+        tmp_path, monkeypatch, public_ok):
+    monkeypatch.setattr(bridge_deploy, "preflight",
+                        lambda host, target: ({"commit": "b" * 40}, "old", "old-ref"))
+    monkeypatch.setattr(bridge_deploy, "run", lambda *a, **k: "")
+    monkeypatch.setattr(bridge_deploy, "healthy", lambda *a: None)
+    monkeypatch.setattr(bridge_deploy, "public_healthy", lambda *a: public_ok)
+    monkeypatch.setattr(bridge_deploy.signal, "signal", lambda *a: None)
+    host = _Host(tmp_path)
+    for _ in range(2):
+        if public_ok:
+            bridge_deploy.deploy(host, DIGEST, "c" * 40)
+        else:
+            with pytest.raises(bridge_deploy.Refused):
+                bridge_deploy.deploy(host, DIGEST, "c" * 40)
+    assert [p.name for p in tmp_path.glob(".env.bak*")] == [".env.bak.bridge"]
+    assert host.env_file.read_bytes().startswith(b"SEAL=secret\n")
+    assert (b"BRIDGE_IMAGE" in host.env_file.read_bytes()) is public_ok
