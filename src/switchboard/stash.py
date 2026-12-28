@@ -46,6 +46,10 @@ DEFAULT_PATH = "~/.switchboard/stash.db"
 #: message; short enough that this never becomes an archive.
 RETENTION_SECONDS = 7 * 24 * 3600
 
+#: Messages under another room key, kept per agent. Anyone who can post can
+#: make these, key or no key, so they are bounded by count as well as by age.
+MAX_WRONG_KEY = 50
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS unopened (
     workspace  TEXT NOT NULL,
@@ -104,6 +108,15 @@ class UnopenedStash:
                     "(workspace, agent_id, seq, message, stashed_at) VALUES (?,?,?,?,?)",
                     (workspace, agent_id, int(seq), json.dumps(message), time.time()),
                 )
+            if message.get("wrong_key"):
+                with conn:                  # apart, so a failure keeps the insert
+                    conn.execute(
+                        "DELETE FROM unopened WHERE workspace=? AND agent_id=? AND seq IN ("
+                        "SELECT seq FROM unopened WHERE workspace=? AND agent_id=? "
+                        "AND json_extract(message, '$.wrong_key') "
+                        "ORDER BY seq DESC LIMIT -1 OFFSET ?)",
+                        (workspace, agent_id, workspace, agent_id, MAX_WRONG_KEY),
+                    )
         except (sqlite3.Error, TypeError, ValueError):
             return
 

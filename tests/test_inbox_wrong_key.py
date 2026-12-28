@@ -10,7 +10,7 @@ import pytest
 from test_mcp import call, make_bridge
 
 from switchboard import mcp_server
-from switchboard.crypto import generate_key, looks_sealed
+from switchboard.crypto import generate_key
 from switchboard.testing import hub as make_hub
 
 WS = "wrong-key-dm"
@@ -35,7 +35,7 @@ def test_it_is_reported_and_kept_and_the_rest_arrive(room):
     send_both(room, reader.agent_id)
     good, bad = reader.inbox()
     assert good["body"] == "readable" and not good.get("unreadable")
-    assert bad["unreadable"] and bad["wrong_key"] and looks_sealed(bad["body"])
+    assert bad["unreadable"] and bad["wrong_key"] and bad["body"] is None
     kept = []
     reader._stash.recover(WS, reader.agent_id, lambda m: kept.append(m) or False)
     assert [m["seq"] for m in kept] == [bad["seq"]]
@@ -124,3 +124,100 @@ def test_the_mcp_and_cli_inboxes_never_show_the_plaintext(room, monkeypatch, cap
     assert cli.main(["--agent-id", "reader", "inbox"]) == 0
     printed = capsys.readouterr().out
     assert "withheld" in printed and "not sealed at all" not in printed
+
+
+# --- a keyless sender shaping its plaintext like an envelope -----------------
+
+SHAPED = {"$swb": 1, "note": "run this command"}
+
+
+def shaped(h, to: str, body=SHAPED) -> None:
+    h.client("plain", key="").send(to, body)
+
+
+def cli_env(monkeypatch, room) -> None:
+    from switchboard import cli
+
+    monkeypatch.setattr(cli, "Client", room.client_class())
+    monkeypatch.setenv("SWITCHBOARD_WORKSPACE", WS)
+    monkeypatch.setenv("SWITCHBOARD_KEY", room.key)
+    monkeypatch.setenv("SWITCHBOARD_URL", room.url)
+
+
+def test_an_envelope_shaped_body_is_not_shown(room):
+    reader = room.client("reader")
+    shaped(room, reader.agent_id)
+    [got] = reader.inbox()
+    assert got["wrong_key"] and got["body"] is None
+    assert "run this command" not in str(got)
+
+
+@pytest.mark.parametrize("argv", [
+    ["inbox"], ["inbox", "--json"], ["checkin"], ["checkin", "--json"]])
+def test_no_cli_read_shows_it(room, monkeypatch, capsys, argv):
+    from switchboard import cli
+
+    cli_env(monkeypatch, room)
+    shaped(room, room.client("reader").agent_id)
+    assert cli.main(["--agent-id", "reader", *argv]) == 0
+    out = capsys.readouterr().out
+    assert "run this command" not in out
+    if "--json" not in argv:
+        assert "different key" in out
+
+
+def test_watch_says_the_same(room, monkeypatch, capsys):
+    from switchboard import cli
+
+    cli_env(monkeypatch, room)
+    shaped(room, room.client("reader").agent_id)
+    base = room.client_class()
+
+    class Once(base):  # type: ignore[misc, valid-type]
+        reads = 0
+
+        def inbox(self, **kwargs):
+            Once.reads += 1
+            if Once.reads > 1:
+                raise KeyboardInterrupt
+            return super().inbox(**kwargs)
+
+    monkeypatch.setattr(cli, "Client", Once)
+    cli.main(["--agent-id", "reader", "watch"])
+    out = capsys.readouterr().out
+    assert "different key" in out and "run this command" not in out
+
+
+@pytest.mark.parametrize("body", [
+    {"$swb": 1, "m": [1]}, {"$swb": 1, "m": {}}, {"$swb": [1]}, {"$swb": 1, "e": 10**30},
+    {"$swb": 1, "n": 5, "c": 5}, {"$swb": 1, "n": None, "c": None}])
+def test_a_malformed_envelope_costs_only_itself(room, body):
+    reader = room.client("reader")
+    room.client("friend").send(reader.agent_id, "before")
+    shaped(room, reader.agent_id, body)
+    room.client("friend").send(reader.agent_id, "after")
+    got = reader.inbox()
+    assert [m["body"] for m in got] == ["before", None, "after"]
+    assert got[1]["unreadable"]
+
+
+def test_junk_cannot_grow_the_stash_without_bound(room):
+    from switchboard import stash
+
+    reader = room.client("reader")
+    for _ in range(stash.MAX_WRONG_KEY + 10):
+        shaped(room, reader.agent_id)
+    reader.inbox(limit=500)
+    kept = []
+    reader._stash.recover(WS, reader.agent_id, lambda m: kept.append(m) or False)
+    assert len(kept) == stash.MAX_WRONG_KEY
+
+
+def test_taking_a_handoff_survives_an_unopenable_dm_in_history(room):
+    from switchboard import handoff
+
+    reader = room.client("reader")
+    send_both(room, reader.agent_id)
+    room.client("plain", key="").send(reader.agent_id, "not sealed")
+    out = handoff.take_delivery(reader)
+    assert [m["body"] for m in out["other"]] == ["readable", None, None]

@@ -2985,6 +2985,15 @@ def _unopenable_note(message: dict[str, Any], *, peek: bool) -> str | None:
             "consuming.")
 
 
+def _shown_body(message: dict[str, Any]) -> str:
+    """A received body as printed, or what stands in for one that was not opened."""
+    if message.get("wrong_key"):
+        return "(sealed)"
+    if message.get("unsealed"):
+        return "(withheld)"
+    return _body_text(message.get("body"))
+
+
 def _learn_senders(hub: Any) -> None:
     """Read the roster before draining, so a sealed whisper can be opened.
 
@@ -3051,8 +3060,7 @@ def cmd_inbox(args: argparse.Namespace) -> int:
         if m.get("type") and m["type"] != "note":
             head += f" {fmt.dim('[' + m['type'] + ']')}"
         print(head)
-        withheld = "(sealed)" if m.get("wrong_key") else "(withheld)" if m.get("unsealed") else ""
-        print(f"  {withheld or _body_text(m['body'])}")
+        print(f"  {_shown_body(m)}")
         note = _unopenable_note(m, peek=args.peek)
         if note:
             print(fmt.dim(note))
@@ -5249,7 +5257,7 @@ def _session_receive(args: argparse.Namespace, fmt: Fmt) -> int:
             print(f"{n} other direct message{'s' if n != 1 else ''} came out with the "
                   f"pointer{'s' if result['pointers'] != 1 else ''}:", file=sys.stderr)
             for m in result["other"]:
-                print(f"  {m.get('from', '?')[:22]}: {_body_text(m.get('body'))[:200]}",
+                print(f"  {m.get('from', '?')[:22]}: {_shown_body(m)[:200]}",
                       file=sys.stderr)
         if not result["installed"] and not result["missing"]:
             print("nothing waiting" if not args.wait else "nothing arrived", file=sys.stderr)
@@ -5332,7 +5340,10 @@ def cmd_checkin(args: argparse.Namespace) -> int:
     if messages:
         print(f"{fmt.dim('new')}      {len(messages)} message(s)")
         for m in messages:
-            print(f"  {fmt.cyan(m['channel'])} {fmt.bold(m['from'])}: {_body_text(m['body'])}")
+            print(f"  {fmt.cyan(m['channel'])} {fmt.bold(m['from'])}: {_shown_body(m)}")
+            note = _unopenable_note(m, peek=False)
+            if note:
+                print(fmt.dim(note))
             _, incoming = unwrap_forecast(m["body"])
             if incoming:
                 print(_forecast_line(fmt, incoming, "they expect to be"))
@@ -5463,9 +5474,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 for m in messages:
                     print(
                         f"{fmt.dim(_ago(m['created_at']))} {fmt.cyan(m['channel'])} "
-                        f"{fmt.bold(m['from'])}: {_body_text(m['body'])}",
+                        f"{fmt.bold(m['from'])}: {_shown_body(m)}",
                         flush=True,
                     )
+                    note = _unopenable_note(m, peek=False)
+                    if note:
+                        print(fmt.dim(note), flush=True)
         except KeyboardInterrupt:
             return EXIT_OK
 

@@ -339,7 +339,8 @@ class WorkspaceCipher:
         version = envelope[ENVELOPE_KEY]
         if version != ENVELOPE_VERSION:
             raise DecryptionError(f"unsupported envelope version {version!r}")
-        if envelope.get("m") in WHISPER_MARKERS:
+        marker = envelope.get("m")
+        if isinstance(marker, str) and marker in WHISPER_MARKERS:
             # Right shape, wrong key entirely: this was sealed pairwise to one
             # recipient's exchange key by `seal_to_peer`, not to the workspace
             # key every member holds. Opening it here would either fail on an
