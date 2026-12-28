@@ -172,6 +172,9 @@ class Keyring:
     keys: dict[str, dict[str, str]] = field(default_factory=dict)
     tokens: dict[str, str] = field(default_factory=dict)
     rooms: list[dict[str, str]] = field(default_factory=list)
+    #: The bridge pairs, so `pair:` names mean a pair and no room is filed
+    #: under one. Only matters while filing; not stored.
+    reserve_pairs: bool = field(default=False, compare=False)
 
     def to_json(self) -> dict[str, Any]:
         return {"keys": self.keys, "tokens": self.tokens, "rooms": self.rooms}
@@ -185,7 +188,7 @@ class Keyring:
     @classmethod
     def from_text(cls, text: str, hubs: frozenset[str] | None = None,
                   prove: Callable[[Invite], str | None] | None = None,
-                  allow_empty: bool = False) -> Keyring:
+                  allow_empty: bool = False, reserve_pairs: bool = False) -> Keyring:
         """Everything linkable in what a person pasted.
 
         Three shapes, mixed freely, because people hold keys in different
@@ -198,7 +201,7 @@ class Keyring:
         key it would be filed under passes its proof-of-room. `prove` checks
         that against the hub, and returns why not.
         """
-        ring = cls()
+        ring = cls(reserve_pairs=reserve_pairs)
         env: dict[str, str] = {}
         leftovers: list[str] = []
         pasted: list[Invite] = []
@@ -283,8 +286,13 @@ class Keyring:
             return
         taken = {r["name"] for r in self.rooms} | {LOBBY}
         base = " ".join(name.split())[:60] or workspace[:24]
+        # A prefix that means something else is rewritten: a suffix would not
+        # remove it.
+        reserved = (LOBBY + ":",) + ((pairing.HANDLE_PREFIX,) if self.reserve_pairs else ())
+        if base.startswith(reserved):
+            base = base.replace(":", " -", 1)
         name, n = base, 2
-        while name in taken or name.startswith(LOBBY + ":"):
+        while name in taken:
             name, n = f"{base} ({n})", n + 1
         self.rooms.append({"name": name, "url": url, "workspace": workspace,
                            "workspace_token": workspace_token, "key_id": key_id})
@@ -946,7 +954,8 @@ the room, and the bridge supplies the key, so the conversation never holds it.</
                     "This bridge does not pair.", 400)
             return self.pairings.begin(request, form)
         try:
-            keyring = Keyring.from_text(form.get("invites", ""), self.hubs, self.prove)
+            keyring = Keyring.from_text(form.get("invites", ""), self.hubs, self.prove,
+                                        reserve_pairs=self.pairing)
         except InviteError as exc:
             return self._form_page({k: v for k, v in request.items() if k != "t"},
                                    str(exc), 400)

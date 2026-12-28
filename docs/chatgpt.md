@@ -182,7 +182,9 @@ with no shell can be one side of a [pair](pairing.md):
    the same string. Press *They match, continue*.
 
 The app can then use `room="pair:<name>"` on any tool, or `join_room` with that
-name. It gets the pair's work room and follows the other side's heals. There is
+name. On a bridge that pairs, a pasted invite whose note starts `pair:` is filed
+as `pair -…` instead. If you signed in before pairing was switched on and have
+such a room, sign in again. It gets the pair's work room and follows the other side's heals. There is
 no `pair heal`, `export` or `share` on this side. One sign-in holds one pair;
 pairing again means signing in again. `unlink_keys` deletes it and tells your
 machine; a sign-in that expires does so silently.

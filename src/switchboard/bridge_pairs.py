@@ -274,6 +274,7 @@ class _Pending:
     code: str = ""
     reply: Any = None
     notes: list[str] = field(default_factory=list)
+    refusal: Any = None
 
 
 def _digest(text: str) -> str:
@@ -338,7 +339,7 @@ class PairingSignIns:
 
         try:
             keyring = (Keyring.from_text(form.get("invites", ""), server.hubs, server.prove,
-                                         allow_empty=True))
+                                         allow_empty=True, reserve_pairs=True))
             code = pairing.PairingCode.decode(text)
         except (InviteError, PairingError) as exc:
             return refuse(str(exc))
@@ -376,7 +377,8 @@ class PairingSignIns:
             return self._stopped(entry.name, "That code is already in use",
                                  "Another sign-in page is pairing with this code.")
         with entry.lock:
-            return self._render(entry)
+            # The first click was refused: the second is told the same, on the form.
+            return entry.refusal if entry.refusal is not None else self._render(entry)
 
     def _accept(self, entry: _Pending, text: str, code: pairing.PairingCode,
                 refuse: Any) -> Any:
@@ -391,13 +393,15 @@ class PairingSignIns:
             if exc.state == "unsent" and entry.store.get(entry.name) is not None:
                 entry.notes = [str(exc)]  # *check* sends the saved answer again
             else:
+                entry.refusal = refuse(str(exc))
                 self._fail(entry, str(exc))
-                return refuse(str(exc))
+                return entry.refusal
         except (*pairing.hub_errors(), CryptoError, OSError) as exc:
             why = (f"The hub could not be reached ({exc.__class__.__name__}). Your code "
                    "has not been used; try again.")
+            entry.refusal = refuse(why)
             self._fail(entry, why)
-            return refuse(why)
+            return entry.refusal
         except Exception:
             self._fail(entry, "Something went wrong while pairing.")
             raise
@@ -424,6 +428,13 @@ class PairingSignIns:
             entry = self._pending.get(data["id"])
         action = form.get("action")
         if entry is None:
+            if action in ("cancel", "mismatch"):
+                # A finished sign-in is dropped too, so this cannot say which.
+                return self._stopped(
+                    data["name"], "This page can no longer stop the pairing",
+                    "It expired, finished or was cancelled, or the bridge restarted, so "
+                    "nothing was stopped just now. If you had already pressed continue, "
+                    "the app may be linked: ask it to unlink your keys.")
             return self._stopped(data["name"], "This pairing sign-in has ended",
                                  "It expired, was cancelled, or the bridge restarted.")
         with entry.lock:

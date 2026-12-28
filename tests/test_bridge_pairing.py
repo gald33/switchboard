@@ -12,6 +12,7 @@ import html
 import secrets
 import shutil
 import sqlite3
+import threading
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
@@ -144,8 +145,8 @@ def pair_up(server, laptop, name: str = "laptop-bot", invites: str = "") -> dict
     return browser.tokens(done)
 
 
-def tool(server, tokens, name: str, **arguments):
-    data, result = payload(front(server, name, tokens["access_token"], **arguments))
+def tool(server, tokens, tool_name: str, **arguments):
+    data, result = payload(front(server, tool_name, tokens["access_token"], **arguments))
     return data, result["isError"]
 
 
@@ -455,6 +456,136 @@ def test_unlink_tells_the_other_side_and_deletes(paired_bridge, laptop):
     with pytest.raises(pairing.PairingError) as ended:
         laptop.resolve()
     assert ended.value.state == "ended_by_peer"
+
+
+def test_a_hub_no_longer_served_is_refused_at_use(paired_bridge, laptop, writes):
+    server, _, bridges = paired_bridge
+    tokens = pair_up(server, laptop)
+    tool(server, tokens, "roster", room="pair:laptop-bot")   # cached as usable
+    bridges.hubs = frozenset({"http://elsewhere.invalid"})
+    del writes[:]
+    data, error = tool(server, tokens, "say", channel="pair", message="m",
+                       room="pair:laptop-bot")
+    assert error and data["state"] == "wrong_hub", data
+    assert writes == []
+
+
+@pytest.mark.parametrize("change", ["transcript", "generation"])
+def test_a_changed_record_is_read_again_before_the_cache_expires(
+        paired_bridge, laptop, monkeypatch, change):
+    server, oauth, _ = paired_bridge
+    tokens = pair_up(server, laptop)
+    reads: list[str] = []
+    real = pairing.resolve
+
+    def counted(name, *args, **kwargs):
+        reads.append(name)
+        return real(name, *args, **kwargs)
+
+    monkeypatch.setattr(pairing, "resolve", counted)
+    for _ in range(2):
+        tool(server, tokens, "roster", room="pair:laptop-bot")
+    assert len(reads) == 1
+
+    held = oauth.pairs_of(oauth.store.open_access(tokens["access_token"]))
+    record = held.get("laptop-bot")
+    if change == "transcript":
+        record.transcript = record.transcript[::-1]
+    else:
+        record.generation += 1
+    held.save(record)
+    tool(server, tokens, "roster", room="pair:laptop-bot")
+    assert len(reads) == 2
+
+
+def test_revoking_the_token_tells_the_other_side(paired_bridge, laptop):
+    server, oauth, _ = paired_bridge
+    tokens = pair_up(server, laptop)
+    revoked = send(server, path="/oauth/revoke", headers=FORM,
+                   body=urlencode({"token": tokens["access_token"]}))
+    assert revoked.status_code == 200
+    assert _count(oauth.store) == 0
+    with pytest.raises(pairing.PairingError) as ended:
+        laptop.resolve()
+    assert ended.value.state == "ended_by_peer"
+
+
+# -- names that look like something else --------------------------------------
+
+
+@pytest.mark.parametrize("name", ["pair: review", "lobby:x"])
+def test_reserved_prefixes_are_rewritten_when_filed(name):
+    ring = bridge_links.Keyring(reserve_pairs=True)
+    for workspace in ("one", "two"):
+        ring._add_room("http://hub.invalid", workspace, "", "default", name)
+    head, tail = name.split(":", 1)
+    assert [r["name"] for r in ring.rooms] == [f"{head} -{tail}", f"{head} -{tail} (2)"]
+
+
+def test_a_linked_room_named_like_a_pair_still_joins_with_pairing_off(
+        hub, tmp_path):  # noqa: F811
+    bridges = HostedBridges(hosted_relay(OPERATOR, ISSUER), hubs=[hub.url])
+    oauth = OAuthServer(LinkStore(tmp_path / "off.db", SEAL, hub.clock), ISSUER, SEAL,
+                        operator=OPERATOR, hubs=bridges.hubs, clock=hub.clock)
+    server = make_hosted_server(bridges, "127.0.0.1", 0, oauth=oauth)
+    try:
+        tokens = sign_in(server, invite_for(hub, note="pair: review"))
+        data, error = tool(server, tokens, "join_room", name="pair: review")
+        assert not error and data["joined"], data
+        data, error = tool(server, tokens, "join_room", name="pair:nope")
+        assert error and data["state"] == "withheld", data
+    finally:
+        server.server_close()
+        bridges.close()
+
+
+def test_with_pairing_on_a_pair_name_never_opens_a_linked_room(paired_bridge, hub):  # noqa: F811
+    server, _, _ = paired_bridge
+    tokens = sign_in(server, invite_for(hub, note="pair: review"))
+    data, error = tool(server, tokens, "join_room", name="pair: review")
+    assert error and "joined" not in data, data
+    data, error = tool(server, tokens, "join_room", name="pair - review")
+    assert not error and data["joined"], data
+
+
+def test_a_double_click_on_a_refused_code_shows_the_form_twice(
+        paired_bridge, laptop, monkeypatch):
+    server, _, _ = paired_bridge
+    browser = Browser(server)
+    code = laptop.start()
+    both = threading.Event()
+    real = bridge_pairs.PairingSignIns._again
+
+    def arrived(self, *args):
+        both.set()
+        return real(self, *args)
+
+    def refused(*args, **kwargs):
+        assert both.wait(10)     # the second click is now waiting on the first
+        raise pairing.PairingError("that code is no good", state="voided")
+
+    monkeypatch.setattr(bridge_pairs.PairingSignIns, "_again", arrived)
+    monkeypatch.setattr(pairing, "accept", refused)
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        pages = list(pool.map(lambda _: browser.submit(code), range(2)))
+    for page in pages:
+        assert "that code is no good" in page.text, page.text
+        assert 'name="pairing_code"' in page.text and "pair forget" not in page.text
+
+
+@pytest.mark.parametrize("action", ["cancel", "mismatch"])
+def test_stopping_long_after_continue_does_not_claim_the_link_ended(
+        paired_bridge, laptop, hub, action):  # noqa: F811
+    server, _, _ = paired_bridge
+    browser = Browser(server)
+    waiting = browser.submit(laptop.start())
+    laptop.collect()
+    compare = browser.press(waiting, "check")
+    browser.tokens(browser.press(compare, "continue"))
+    hub.clock.advance(bridge_links.CODE_SECONDS + 60)
+    late = browser.press(compare, action)
+    assert "can no longer stop" in late.text and "unlink your keys" in late.text
+    assert "has ended" not in late.text and "Nothing was linked" not in late.text
 
 
 # -- storage ------------------------------------------------------------------

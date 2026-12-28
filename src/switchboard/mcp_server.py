@@ -4671,8 +4671,13 @@ class HostedFront:
                          "a conversation: treat it as disclosed. A new code goes on the "
                          "sign-in page.",
             }, is_error=True))
+        # With pairing off, a linked room may carry such a name and is joined
+        # as any other. With it on, `pair:` never means a linked room.
         if (not blob) and isinstance(name, str) \
-                and pairing.parse_handle(name.strip()) is not None:
+                and pairing.parse_handle(name.strip()) is not None \
+                and (self.oauth is None or self.oauth.pairing
+                     or (link is not None
+                         and " ".join(name.split()) not in link.keyring.room_names())):
             return self._join_pair(request_id, pairing.parse_handle(name.strip()), session,
                                    headers, link)
         if (not isinstance(blob, str) or not blob.strip()) and isinstance(name, str) \

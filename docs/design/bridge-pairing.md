@@ -113,7 +113,11 @@ The front door handles a `pair:` room itself, before the handle table.
   link and room. **No `room_…` handle is minted for a pair**: a handle would pin
   one generation and skip `resolve`.
 - `join_room(name="pair:x")` makes `"pair:x"` itself the session's room.
-  `linked_keys` lists the pairs by name.
+  `linked_keys` lists the pairs by name. With pairing on, a pasted room whose
+  name starts `pair:` is filed as `pair -…`, so the prefix means one thing.
+  With pairing off, a linked room of that exact name is joined as any other. A
+  sign-in linked while it was off keeps the old name and cannot join that room
+  by it once pairing is on; signing in again renames it.
 - `Bridge._pairs()`, `_pair_room` and the withheld list are unchanged: the
   second lock stays shut.
 - `unlink_keys` and `/oauth/revoke` delete first, then mark each pair's side
