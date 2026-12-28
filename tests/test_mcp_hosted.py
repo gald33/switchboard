@@ -763,3 +763,16 @@ def test_a_batch_has_a_limit_at_the_front_door(hosted):
     assert response.status_code == 400
     assert "Mcp-Session-Id" not in response.headers
     assert len(send(server, path="/mcp", body=most[1:]).json()) == mcp_server.HTTP_MAX_BATCH
+
+
+def test_a_session_keeps_only_the_client_name(hosted):
+    server, _ = hosted
+
+    def opened(info):
+        reply = send(server, path="/mcp", body=rpc("initialize", clientInfo=info))
+        return server.front._sessions[reply.headers["Mcp-Session-Id"]]["client"]
+
+    assert opened({"name": "n" * 5000, "title": "Some App", "extra": "x" * 5000,
+                   "icons": ["y" * 5000]}) == {"name": "n" * 100, "title": "Some App"}
+    assert opened({"name": {"deep": "x" * 5000}, "title": 7}) == {}
+    assert opened("x" * 5000) == {}

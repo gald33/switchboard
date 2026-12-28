@@ -4187,8 +4187,12 @@ class HostedFront:
 
     def _new_session(self, client_info: Any) -> str:
         sid = secrets.token_urlsafe(24)
+        # A session lasts, so it keeps only what `_client_label` reads, cut short.
+        given = client_info if isinstance(client_info, dict) else {}
+        client = {key: given[key][:100] for key in ("title", "name")
+                  if isinstance(given.get(key), str)}
         with self._lock:
-            self._sessions[sid] = {"client": client_info, "room": None, "seen": self._clock()}
+            self._sessions[sid] = {"client": client, "room": None, "seen": self._clock()}
             self._prune(self._sessions, self.max_sessions, lambda s: s["seen"])
         return sid
 
