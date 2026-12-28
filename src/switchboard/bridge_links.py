@@ -249,8 +249,11 @@ class Keyring:
             return
         taken = {r["name"] for r in self.rooms} | {LOBBY}
         base = " ".join(name.split())[:60] or workspace[:24]
+        # `lobby:<key id>` names a key's lobby, so no room is filed under it.
+        if base.startswith(LOBBY + ":"):
+            base = base.replace(":", " -", 1)
         name, n = base, 2
-        while name in taken or name.startswith(LOBBY + ":"):
+        while name in taken:
             name, n = f"{base} ({n})", n + 1
         self.rooms.append({"name": name, "url": url, "workspace": workspace,
                            "workspace_token": workspace_token, "key_id": key_id})
