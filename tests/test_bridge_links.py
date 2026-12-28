@@ -701,3 +701,19 @@ def test_a_bare_key_on_the_sign_in_page_links(signed, hub):  # noqa: F811
     data, result = payload(front(server, "join_room", tokens["access_token"],
                                  invite=invite_for(hub, key=None, token=None)))
     assert not result["isError"], data
+
+
+def test_sign_ins_not_yet_redeemed_have_a_limit(signed, monkeypatch):
+    server, oauth, _ = signed
+    monkeypatch.setattr(bridge_links, "MAX_PENDING_CODES", 3)
+    client_id = _register(server).json()["client_id"]
+    _, challenge = _pkce()
+    page = send(server, "GET", "/oauth/authorize?" + _authorize_query(client_id, challenge))
+    request = page.text.split('name="request" value="')[1].split('"')[0]
+    form = urlencode({"request": request.replace("&amp;", "&"), "invites": "k" * 43,
+                      "action": "link"})
+    codes = []
+    for _ in range(5):
+        submitted = send(server, path="/oauth/authorize", headers=FORM, body=form)
+        codes.append(parse_qs(urlsplit(submitted.headers["Location"]).query)["code"][0])
+    assert list(oauth._codes) == codes[-3:]

@@ -3574,6 +3574,9 @@ OPENAI_CHALLENGE_PATH = "/.well-known/openai-apps-challenge"
 HTTP_MAX_BODY = 4 * 1024 * 1024
 #: The most messages one JSON-RPC batch may hold. Only 2025-03-26 has batches.
 HTTP_MAX_BATCH = 20
+#: The longest invite join_room reads. A real one is a few hundred characters
+#: plus its note.
+HTTP_MAX_INVITE = 8 * 1024
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
 
 #: What a hosted bridge's source is, and how to check a build of it. The
@@ -4470,6 +4473,11 @@ class HostedFront:
         blob = arguments.get("invite")
         name = arguments.get("name")
         seed = link.link_id if link is not None else None
+        if isinstance(blob, str) and len(blob) > HTTP_MAX_INVITE:
+            return _response(request_id, _tool_result({
+                "joined": False, "error": (
+                    f"That invite is longer than {HTTP_MAX_INVITE} characters. Ask for "
+                    "one with a shorter note.")}, is_error=True))
         if (not isinstance(blob, str) or not blob.strip()) and isinstance(name, str) \
                 and name.strip() and self.oauth is not None:
             if link is None:

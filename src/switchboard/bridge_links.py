@@ -70,6 +70,9 @@ REFRESH_SECONDS = 90 * 86400
 #: as theft: a client that lost the response to its refresh and retried.
 REFRESH_GRACE_SECONDS = 60
 CODE_SECONDS = 600
+#: Sign-ins sent back to their app and not yet redeemed. An app redeems at once,
+#: so past this the oldest is dropped.
+MAX_PENDING_CODES = 256
 #: Where an app may ask for the code to be sent. A sign-in page is a place
 #: people paste keys; a client that could name any redirect could collect
 #: them. Loopback is allowed too, for testing on your own machine.
@@ -816,6 +819,8 @@ the room, and the bridge supplies the key, so the conversation never holds it.</
         with self._lock:
             for stale in [c for c, v in self._codes.items() if v["exp"] < now]:
                 del self._codes[stale]
+            while len(self._codes) >= MAX_PENDING_CODES:
+                del self._codes[next(iter(self._codes))]
             self._codes[code] = {**request, "keyring": keyring, "exp": now + CODE_SECONDS}
         return self._send_back(request["redirect_uri"], request["state"], {"code": code})
 

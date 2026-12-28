@@ -776,3 +776,13 @@ def test_a_session_keeps_only_the_client_name(hosted):
                    "icons": ["y" * 5000]}) == {"name": "n" * 100, "title": "Some App"}
     assert opened({"name": {"deep": "x" * 5000}, "title": 7}) == {}
     assert opened("x" * 5000) == {}
+
+
+def test_an_invite_has_a_length_limit(hub, hosted):
+    server, _ = hosted
+    long = invite_for(hub, note="n" * mcp_server.HTTP_MAX_INVITE)
+    refused, is_error, _ = front_call(server, "join_room", connect(server), invite=long)
+    assert is_error and not refused["joined"] and "nnnn" not in str(refused)
+    assert not server.front._rooms
+    usual = invite_for(hub, note="n" * 500)
+    assert front_call(server, "join_room", connect(server), invite=usual)[0]["joined"]
