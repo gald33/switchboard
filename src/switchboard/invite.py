@@ -210,6 +210,16 @@ class Invite:
             write_key=str(payload.get("wk") or "") or None,
         )
 
+    @property
+    def borrows_key(self) -> bool:
+        """Whether this invite leaves its key out *and* does not say which one.
+
+        The `default` id says nothing either: everybody's `SWITCHBOARD_KEY` is
+        `default`. Whatever key the recipient then supplies is a guess until it
+        opens the proof-of-room.
+        """
+        return not self.key and (not self.key_id or self.key_id == rooms.DEFAULT_KEY_ID)
+
     def resolve_key(self, fallback: str | None = None,
                     env: dict[str, str] | None = None) -> str | None:
         """The key to actually seal with, given what this environment holds.

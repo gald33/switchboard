@@ -130,8 +130,16 @@ in the chat at all:
   `join_room(name="repo")`.
 
 For any other room under a linked key, a key-less invite is completed from
-your linked keys by the key id it names. A key id you haven't linked is refused and named, never guessed:
-the right room on the wrong key is a room that looks exactly like a quiet one.
+your linked keys by the key id it names. A key id you haven't linked is refused
+and named: the right room on the wrong key is a room that looks exactly like a
+quiet one.
+
+An invite that names no key (or only `default`, which everybody's
+`SWITCHBOARD_KEY` is) is opened with your team key only if that key passes the
+invite's proof-of-room. The same goes for such an invite pasted on the sign-in
+page without its key. The proof lasts 24 hours, so an older one is refused:
+ask for a fresh `switchboard invite --no-key`, or link the room with an invite
+that carries its key.
 `linked_keys` lists the key ids and the room names, never the keys.
 `unlink_keys` deletes them from the bridge at once; the next call that needs
 them asks you to sign in again, which is also how you link different keys.

@@ -14,6 +14,7 @@ import secrets
 import socket
 import subprocess
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
@@ -30,7 +31,7 @@ from .crypto import (
     seal_to_peer,
     unseal_from_peer,
 )
-from .invite import PROBE_SENTINEL, Invite
+from .invite import PROBE_SENTINEL, Invite, InviteError
 from .signing import SigningIdentity
 from .writekey import RoomWriteKey, WriteKeyError
 
@@ -88,6 +89,38 @@ class UnknownPeerExchangeKey(SwitchboardError):
     silently downgrading a `whisper` into an unsealed message would hand the
     caller exactly the confidentiality it explicitly asked to avoid.
     """
+
+
+class PeerKeyChanged(SwitchboardError):
+    """`whisper()` to a peer now announcing a different exchange key.
+
+    Deliberately not an `UnknownPeerExchangeKey`: callers answer that one by
+    sending room-sealed instead, and whoever re-announced holds the room key.
+    """
+
+
+#: Set while `verify()` reads the board, the one thing a client may do with a
+#: borrowed key before that key has been proved.
+_PROVING: ContextVar[bool] = ContextVar("switchboard_proving", default=False)
+
+_UNPROVEN = {
+    "wrong_room": "it cannot read what is in that room (a different key, or a room "
+                  "that is not encrypted)",
+    "probe_gone": "the proof is not there: it has expired, or this key cannot find it "
+                  "(a different key, or a room that is not encrypted)",
+    "no_probe": "the invite carries no proof to check it against",
+}
+
+
+def unproven_reason(check: RoomCheck) -> str:
+    """Why a borrowed key was refused, for whoever pasted the invite."""
+    return (
+        "this invite carries no key and names none, so it is opened only with a key "
+        "that passes its proof-of-room, and the one held here did not: "
+        f"{_UNPROVEN.get(check.verdict, check.detail)}. Nothing was registered or "
+        "written. Ask for a fresh invite (a proof lasts 24 hours) or one that "
+        "carries the key."
+    )
 
 
 # --- identity ---------------------------------------------------------------
@@ -600,6 +633,11 @@ class _Base:
     #: `verify()` checks, and is what makes a joined room re-describable.
     invite: Invite | None = None
 
+    #: True while this client holds a key its invite neither carried nor named
+    #: and that has not yet passed the invite's proof-of-room. Every request
+    #: but `verify()`'s own reads checks it first.
+    needs_proof: bool = False
+
     @classmethod
     def from_invite(cls, blob: str | Invite, *, agent_id: str | None = None,
                     **kwargs: Any) -> Any:
@@ -614,6 +652,11 @@ class _Base:
         Deliberately does no I/O. Verification is a round trip and belongs to
         the caller's event loop, not a constructor: see `verify()`, which the
         sync and async clients each implement in their own idiom.
+
+        One case cannot be left to the caller. When the invite neither carries
+        its key nor names it, the key used is whatever this process holds, so
+        the client proves it before its first request and raises `InviteError`,
+        having sent nothing, when the proof does not pass.
 
         Everything else about this process is kept — identity, timing history,
         peer log — because those are properties of *you*, not of the room you
@@ -643,6 +686,7 @@ class _Base:
         )
         client = cls(config, agent_id=agent_id, key=key, **kwargs)
         client.invite = invite
+        client.needs_proof = invite.borrows_key and key is not None
         return client
 
     _VERIFIED = RoomCheck(
@@ -696,6 +740,7 @@ class _Base:
 
     def _verified(self) -> RoomCheck:
         """The pass, worded for what was actually proved."""
+        self.needs_proof = False
         return self._VERIFIED if self.encrypted else self._VERIFIED_PLAIN
 
     def _holds_unreadable(self, board: list[dict[str, Any]]) -> bool:
@@ -790,9 +835,15 @@ class _Base:
         #: already seen, and no security property rides on it persisting —
         #: it is a convenience cache, not a trust store.
         self._peer_exchange_keys: dict[str, str] = {}
-        #: One roster read per client when a whisper misses, not one per call.
+        #: A second exchange key announced for a peer already in the map above.
+        #: Nothing is sealed to it, or opened with it, until `accept_peer_key`.
+        self._peer_exchange_changes: dict[str, str] = {}
+        #: The one roster read a whisper to an unknown peer makes, and what it
+        #: gave, so a loop over unknown peers costs one read and not one each.
+        self._whisper_roster: list[dict[str, Any]] | None = None
+        self._whisper_failure: Exception | None = None
         self._refreshed_for_whisper = False
-        #: Same, for the receive side — see `_learn_peers_before_reading`.
+        #: One roster read before the first inbox: see `_learn_peers_before_reading`.
         self._refreshed_for_read = False
 
     def _writer_for(self, workspace: str, seed: str | None) -> RoomWriteKey | None:
@@ -1006,7 +1057,15 @@ class _Base:
             agent_id = agent.get("agent_id", "")
             exchange_key = agent.get("exchange_key")
             if isinstance(exchange_key, str) and exchange_key and agent_id != self.agent_id:
-                self._peer_exchange_keys[agent_id] = exchange_key
+                # The first key seen stays. A restart and somebody else
+                # announcing as this peer look the same here, stale or not, and
+                # a whisper sealed to the wrong one cannot be taken back.
+                if self._peer_exchange_keys.setdefault(agent_id, exchange_key) == exchange_key:
+                    self._peer_exchange_changes.pop(agent_id, None)
+                else:
+                    self._peer_exchange_changes[agent_id] = exchange_key
+            if agent_id in self._peer_exchange_changes:
+                agent["exchange_key_changed"] = True
             key = agent.get("pubkey")
             if not isinstance(key, str) or not key:
                 continue
@@ -1111,20 +1170,26 @@ class _Base:
         like `public_key` above and for the same reason."""
         return self.signing.exchange_key if self.signing else None
 
+    def accept_peer_key(self, who: str) -> bool:
+        """Trust the exchange key `who` now announces, after it changed.
+
+        Call it once you have reason to believe the peer really restarted:
+        the roster cannot tell that apart from somebody announcing as them.
+        False when there is no changed key to accept.
+        """
+        hub_id = self.peer_id(who)
+        key = self._peer_exchange_changes.pop(hub_id, None)
+        if key is None:
+            return False
+        self._peer_exchange_keys[hub_id] = key
+        return True
+
     def _peer_exchange_key_for(self, to_agent: str) -> str:
         """The exchange key `whisper(to_agent, ...)` would seal to, or a clear,
         actionable error.
 
-        **Reads the roster itself before giving up.** The error this used to
-        raise told the caller to "call agents() ... before whispering", which
-        is a remedy the method can perform in one request and could not
-        previously be bothered to. Observed 2026-09-07: the documented path for
-        first contact needed a key that only exists after first contact, and
-        four sealed messages — one of them an authorisation to act on a
-        production host — were accepted by the hub and openable by nobody.
-
-        The refresh is attempted once per miss, not per call, so a loop over
-        unknown peers costs one roster read rather than one each.
+        `whisper` reads the roster itself before giving up (once per client),
+        and the error says only what that read showed.
 
         Still never falls back to an unsealed `send`. A caller that reached for
         `whisper` explicitly wanted the peer-only property, and silently
@@ -1133,26 +1198,41 @@ class _Base:
         the surface with somebody to tell — see `cmd_whisper`.
         """
         hub_id = self.peer_id(to_agent)
-        key = self._peer_exchange_keys.get(hub_id)
-        if key is None and not self._refreshed_for_whisper:
-            # Do the thing the error message asks for. Best effort: a roster
-            # that will not load leaves the raise below saying so, which is
-            # the same answer the caller got before.
-            self._refreshed_for_whisper = True
-            try:
-                self.agents()
-            except Exception:      # noqa: BLE001 -- a worse error, not a new one
-                pass
-            key = self._peer_exchange_keys.get(hub_id)
-        if key is None:
-            raise UnknownPeerExchangeKey(
-                f"no exchange key known for {to_agent!r} ({hub_id[:22]}…). "
-                "The roster was read and this peer is not on it, so there is "
-                "nothing to seal to yet — they have not announced, or their "
-                "presence has expired. `say`/`dm` them instead, or leave a "
-                "`listener/` note on the board that outlives a roster entry."
+        short = f"{to_agent!r} ({hub_id[:22]}…)"
+        if hub_id in self._peer_exchange_changes:
+            raise PeerKeyChanged(
+                f"{short} is announcing a different exchange key than the one seen "
+                "earlier, so nothing was sent. A restart does this, and so does "
+                "anyone holding the room key who announces under that id. Confirm "
+                "with the peer or its owner by some way outside this room, then "
+                "accept the new key (`accept_peer_key`, or `accept_changed_peer` on the "
+                "whisper tool)."
             )
-        return key
+        key = self._peer_exchange_keys.get(hub_id)
+        if key is not None:
+            return key
+        roster, failure = self._whisper_roster, self._whisper_failure
+        entry = next((a for a in roster or () if a.get("agent_id") == hub_id), None)
+        if roster is None:
+            why = ("The roster could not be read"
+                   f"{f' ({failure.__class__.__name__})' if failure else ''}, so whether "
+                   "this peer is there is not known")
+        elif entry is None:
+            why = ("The roster was read and this peer was not on it: they had not "
+                   "announced, or their presence had expired")
+        elif entry.get("unreadable"):
+            why = ("This peer is on the roster, but this workspace's key cannot open "
+                   "what it published: it is on a different key")
+        else:
+            why = "This peer is on the roster but has published no exchange key"
+        raise UnknownPeerExchangeKey(
+            f"no exchange key known for {short}. {why}. `say`/`dm` them instead, or "
+            "leave a `listener/` note on the board that outlives a roster entry."
+        )
+
+    def _wants_roster_for(self, to_agent: str) -> bool:
+        return self.signing is not None and not self._refreshed_for_whisper and \
+            self.peer_id(to_agent) not in self._peer_exchange_keys
 
     def _note_unread(self, result: dict[str, Any]) -> dict[str, Any]:
         """Remember any `unread_dms` the hub volunteered, and pass it through.
@@ -1223,6 +1303,8 @@ class _Base:
                 # other message this process could not read.
                 message["unreadable"] = True
                 self._stash_unopened(message)
+                if sender in self._peer_exchange_changes:
+                    message["sender_key_changed"] = True
         return messages
 
     def _stash_unopened(self, message: dict[str, Any]) -> None:
@@ -1553,10 +1635,14 @@ class Client(_Base):
         """
         if self.invite is None or not self.invite.probe:
             return self._no_probe()
-        value = self.board_get(self.invite.probe)
-        if value == PROBE_SENTINEL:
-            return self._verified()
-        return self._read_proof(value, self.board_list())
+        proving = _PROVING.set(True)
+        try:
+            value = self.board_get(self.invite.probe)
+            if value == PROBE_SENTINEL:
+                return self._verified()
+            return self._read_proof(value, self.board_list())
+        finally:
+            _PROVING.reset(proving)
 
     def __enter__(self) -> Client:
         return self
@@ -1571,6 +1657,10 @@ class Client(_Base):
     def _call(self, method: str, path: str, *, cipher: Any = _UNSET,
               blind_params: bool = True, tolerate: frozenset[str] = frozenset(),
               **kwargs: Any) -> dict[str, Any]:
+        if self.needs_proof and not _PROVING.get():
+            check = self.verify()
+            if not check.ok:
+                raise InviteError(unproven_reason(check))
         if cipher is _UNSET:
             cipher = self.cipher
         kwargs = self._seal_request(path, kwargs, cipher, blind_params=blind_params)
@@ -1706,10 +1796,19 @@ class Client(_Base):
         plaintext room only the inner seal protects the content, and that
         confidentiality against fellow workspace members is real either way.
 
-        Raises `UnknownPeerExchangeKey` if `to_agent`'s exchange key has not
-        been learned yet — call `agents()` first. Never falls back to an
-        unsealed `send`.
+        Raises `UnknownPeerExchangeKey` if no exchange key can be had for
+        `to_agent`, and `PeerKeyChanged` if it now announces a different one
+        than before (see `accept_peer_key`). Never falls back to an unsealed
+        `send`.
         """
+        if self._wants_roster_for(to_agent):
+            self._refreshed_for_whisper = True
+            try:
+                self._whisper_roster = self.agents(workspace=workspace)
+            except InviteError:
+                raise
+            except Exception as exc:      # noqa: BLE001 -- reported by the lookup
+                self._whisper_failure = exc
         envelope = self._seal_whisper_body(to_agent, body)
         return self.send(to_agent, envelope, type=type, ttl=ttl, workspace=workspace)
 
@@ -1891,10 +1990,14 @@ class AsyncClient(_Base):
         """The async half of `Client.verify`. Same verdicts, same wording."""
         if self.invite is None or not self.invite.probe:
             return self._no_probe()
-        value = await self.board_get(self.invite.probe)
-        if value == PROBE_SENTINEL:
-            return self._verified()
-        return self._read_proof(value, await self.board_list())
+        proving = _PROVING.set(True)
+        try:
+            value = await self.board_get(self.invite.probe)
+            if value == PROBE_SENTINEL:
+                return self._verified()
+            return self._read_proof(value, await self.board_list())
+        finally:
+            _PROVING.reset(proving)
 
     async def __aenter__(self) -> AsyncClient:
         return self
@@ -1909,6 +2012,10 @@ class AsyncClient(_Base):
     async def _call(self, method: str, path: str, *, cipher: Any = _UNSET,
                     blind_params: bool = True, tolerate: frozenset[str] = frozenset(),
                     **kwargs: Any) -> dict[str, Any]:
+        if self.needs_proof and not _PROVING.get():
+            check = await self.verify()
+            if not check.ok:
+                raise InviteError(unproven_reason(check))
         if cipher is _UNSET:
             cipher = self.cipher
         kwargs = self._seal_request(path, kwargs, cipher, blind_params=blind_params)
@@ -2017,6 +2124,14 @@ class AsyncClient(_Base):
                       ttl: float | None = None,
                       workspace: str | None = None) -> dict[str, Any]:
         """The async half of `Client.whisper`. Same envelope, same guarantee."""
+        if self._wants_roster_for(to_agent):
+            self._refreshed_for_whisper = True
+            try:
+                self._whisper_roster = await self.agents(workspace=workspace)
+            except InviteError:
+                raise
+            except Exception as exc:      # noqa: BLE001 -- reported by the lookup
+                self._whisper_failure = exc
         envelope = self._seal_whisper_body(to_agent, body)
         return await self.send(to_agent, envelope, type=type, ttl=ttl, workspace=workspace)
 

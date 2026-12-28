@@ -171,7 +171,8 @@ class Keyring:
                    rooms=list(data.get("rooms") or []))
 
     @classmethod
-    def from_text(cls, text: str, hubs: frozenset[str] | None = None) -> Keyring:
+    def from_text(cls, text: str, hubs: frozenset[str] | None = None,
+                  prove: Callable[[Invite], str | None] | None = None) -> Keyring:
         """Everything linkable in what a person pasted.
 
         Three shapes, mixed freely, because people hold keys in different
@@ -179,19 +180,32 @@ class Keyring:
         environment lines (`SWITCHBOARD_KEY=...`, `SWITCHBOARD_KEY_OPS=...`,
         `SWITCHBOARD_WRITE_KEY...`, `SWITCHBOARD_TOKEN`, `SWITCHBOARD_URL`,
         `SWITCHBOARD_WORKSPACE`), or one bare key on its own.
+
+        An invite that leaves its key out and names none is filed only if the
+        key it would be filed under passes its proof-of-room. `prove` checks
+        that against the hub, and returns why not.
         """
         ring = cls()
         env: dict[str, str] = {}
         leftovers: list[str] = []
+        pasted: list[Invite] = []
         for line in (text or "").splitlines():
             invites = INVITE_PATTERN.findall(line)
             for blob in invites:
-                ring._add_invite(Invite.decode(blob), hubs)
+                pasted.append(Invite.decode(blob))
             match = ENV_LINE.match(line)
             if match and not invites:
                 env[match.group(1)] = match.group(3)
             elif not invites:
                 leftovers.extend(line.split())
+        # Invites that say which key they mean go first, so that one which
+        # does not never decides where a room they also name is filed.
+        unproven: list[tuple[str, Invite]] = []
+        for invite in sorted(pasted, key=lambda i: 0 if i.key else 1 + i.borrows_key):
+            filed = len(ring.rooms)
+            ring._add_invite(invite, hubs)
+            if invite.borrows_key and len(ring.rooms) > filed:
+                unproven.append((ring.rooms[-1]["name"], invite))
         ring._add_env(env, hubs)
         if leftovers:
             if len(leftovers) == 1 and _is_key(leftovers[0]) and not ring.keys:
@@ -210,6 +224,13 @@ class Keyring:
                     "pasted carries it. Add the key, or an invite made without --no-key.")
         if len(ring.keys) > MAX_KEYS or len(ring.rooms) > MAX_ROOMS:
             raise InviteError(f"at most {MAX_KEYS} keys and {MAX_ROOMS} rooms per sign-in")
+        for name, invite in unproven:
+            completed = ring.complete(invite)
+            why = prove(completed) if prove is not None else (
+                "this invite carries no key and names none, and nothing here can check "
+                "its proof-of-room. Nothing was registered or written.")
+            if why is not None:
+                raise InviteError(f"the room {name!r}: {why} Or take that line out.")
         return ring
 
     # -- building --
@@ -580,6 +601,9 @@ class OAuthServer:
                  operator: str = "", hubs: frozenset[str] | None = None,
                  redirect_hosts: tuple[str, ...] = DEFAULT_REDIRECT_HOSTS,
                  clock: Callable[[], float] = time.time) -> None:
+        #: How a pasted keyless invite is checked against its hub. Set by the
+        #: front door that serves this sign-in; without it such a room is refused.
+        self.prove: Callable[[Invite], str | None] | None = None
         self.store = store
         self.issuer = issuer.rstrip("/")
         self.operator = operator or "an unnamed operator"
@@ -802,7 +826,7 @@ the room, and the bridge supplies the key, so the conversation never holds it.</
             return self._send_back(request["redirect_uri"], request["state"],
                                    {"error": "access_denied"})
         try:
-            keyring = Keyring.from_text(form.get("invites", ""), self.hubs)
+            keyring = Keyring.from_text(form.get("invites", ""), self.hubs, self.prove)
         except InviteError as exc:
             return self._form_page({k: v for k, v in request.items() if k != "t"},
                                    str(exc), 400)
