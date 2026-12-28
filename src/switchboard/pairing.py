@@ -698,6 +698,9 @@ class PairRecord:
     handshake: str | None = field(default=None, repr=False)
     code_expires_at: float | None = None
     strategy: str = "derive"
+    #: Write nothing into the pair room: a responder whose person has not yet
+    #: said the pairing is theirs (a hosted bridge's sign-in page).
+    quiet: bool = False
     v: int = PROTOCOL
     #: Where this record came from: the store, or an environment variable.
     #: Not written to disk.
@@ -1528,7 +1531,7 @@ def _refuse_used(seen: _Channel, code: PairingCode) -> None:
 def accept(blob: str, base: ClientConfig | None = None, *, store: Store,
            connect: Connect = _default_connect, name: str | None = None,
            note: str = "", agent_id: str | None = None,
-           now: float | None = None) -> Accepted:
+           now: float | None = None, quiet: bool = False) -> Accepted:
     """Redeem a code: the side that may not stay should run this.
 
     Optimistic: the pair is usable the moment this returns, in work room 0,
@@ -1537,6 +1540,10 @@ def accept(blob: str, base: ClientConfig | None = None, *, store: Store,
     is left unspent rather than spent on a pair nobody holds. Once saved, an
     answer that did not reach the hub is resent by the next use of the pair
     (or a re-run of this) while the code is still live.
+
+    `quiet` keeps this side's record out of the pair room, here and in every
+    later call, until the caller clears it on the record. The answer still
+    goes to the handshake room: that is the handshake.
     """
     _need_crypto()
     code = PairingCode.decode(blob)
@@ -1608,6 +1615,7 @@ def accept(blob: str, base: ClientConfig | None = None, *, store: Store,
                         **({"n": note[:200]} if note else {})},
                 sent=False, last_used_at=local, room_read_at=local,
                 handshake=_b64e(code.secret), code_expires_at=float(code.expires_at),
+                quiet=quiet,
             )
             # The commit point. If this machine cannot keep the pair, stop
             # here: the code is unspent and can be redeemed again.
@@ -2058,7 +2066,11 @@ def _publish_side(record: PairRecord, base: ClientConfig | None, *, connect: Con
     stops two processes on *this* machine — a listener refreshing, a heal —
     from writing over each other's view of the pair. The two machines never
     write the same record, so between them there is nothing to race.
+
+    A `quiet` record is not written at all.
     """
+    if record.quiet:
+        return None
     with connect(_pair_config(record, base), agent_id=_agent()) as hub:
         entry = hub.board_set(_side_key(record.role),
                               _side_value(record, ended=ended, reason=reason, now=now),

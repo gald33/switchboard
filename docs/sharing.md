@@ -387,7 +387,11 @@ unrelated tool it rides on.
 
 `share_new`, `share_accept` and `share_leave` are marked destructive, so a
 client that asks before such a call asks before these: none has an undo,
-because nothing in sharing is taken back. The hosted bridge withholds all four
+because nothing in sharing is taken back. A pair whose other side is a
+[hosted bridge](chatgpt.md#pairing-a-hosted-bridge) hands its operator the keys
+of every room offered over it; `share new --from` carries such a pair into the
+new list without marking it, and `pair forget` does not take back keys already
+offered. The hosted bridge withholds all four
 `share_*` tools and refuses `shared:` handles (`withheld`), as it does pairing:
 the rooms travel over pairs it does not keep, and their keys would sit on its
 operator's disk.

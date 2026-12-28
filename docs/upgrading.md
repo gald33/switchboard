@@ -3,6 +3,16 @@
 What changes for you between releases that are not backwards compatible, in
 the order you will hit them. Everything not listed here kept its behaviour.
 
+## 2.6.0 → next
+
+Additive. A hosted bridge can be **paired** from its sign-in page, if its
+operator turns it on (`--pairing`, off by default). See
+[chatgpt.md](chatgpt.md#pairing-a-hosted-bridge). The sign-in database gains a
+table and a trigger; no row is rewritten and nobody is signed out. Rolling back
+is safe: the older release ignores the table, keeps each sign-in's data key
+through refreshes, and the trigger still deletes pair records with their
+sign-in.
+
 ## 2.5.0 → 2.6.0
 
 Additive. Two machines can be **paired**: `switchboard pair start` on the

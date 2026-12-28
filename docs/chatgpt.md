@@ -168,6 +168,57 @@ keys and act with them. That is the service: it encrypts for you.
 to that sign-in. Its handle alone, or someone else's sign-in, gets the sign-in
 prompt, not the room.
 
+### Pairing a hosted bridge
+
+Off unless the operator turns it on (`--pairing`). Where it is on, a client
+with no shell can be one side of a [pair](pairing.md):
+
+1. On your own machine, `switchboard pair start`.
+2. Start the sign-in from your app. On the bridge's page, paste the code into
+   *Pairing code*. Keys are optional beside it.
+3. The page waits. On your machine, `switchboard pair wait <name>`, then press
+   *Check*.
+4. The page shows the SAS. `switchboard pair status` on your machine must show
+   the same string. Press *They match, continue*.
+
+The app can then use `room="pair:<name>"` on any tool, or `join_room` with that
+name. It gets the pair's work room and follows the other side's heals. There is
+no `pair heal`, `export` or `share` on this side. One sign-in holds one pair;
+pairing again means signing in again. `unlink_keys` deletes it and tells your
+machine; a sign-in that expires does so silently.
+
+**Paste only a code you just made yourself**, and continue only if you started
+this sign-in from your own app just now. A code someone sends you pairs your
+app with them. A sign-in *link* someone sends you is the reverse: their app is
+waiting behind that page, so your code would pair you with it, and the two
+strings would match.
+
+If you press *They don't match* or *Cancel*, or the page times out (30
+minutes) or the bridge restarts, run `switchboard pair forget <name>` on your
+machine: the page cannot end your side for you.
+
+**What the operator can see.** A hosted pair is not a pair between two machines
+you own: one end is the operator's. The operator, and anyone terminating TLS in
+front of the bridge (Cloudflare on the managed one):
+
+- sees the pairing code, the SAS, and everything the app reads or writes there;
+- while serving a request, holds the pair secret, which opens every work room
+  generation, past and future, and the pair room;
+- can read **every shared room you offer over this pair**, although the bridge
+  never reads them itself. `switchboard share new --from <room>` carries the
+  bridge's pair into the new room's list like any other, without saying which
+  pair is a bridge. `pair forget` does not take back room keys already offered:
+  make a new room without it;
+- can write as the bridge's side, and can keep a copy of the secret that
+  `unlink_keys` does not delete. Only `pair forget` on your machine ends your
+  side;
+- is not caught by the SAS, which checks your machine against this page and
+  cannot check the page.
+
+The database keeps each pair's record sealed under a key that exists only
+inside the sign-in's sealed tokens. It shows which sign-ins have records, how
+many, how big and when they change; no name, hub, key or secret.
+
 ### Keys stay out of the conversation
 
 With sign-in on, no tool on the bridge takes a key or hands one back:
@@ -232,12 +283,10 @@ else's server shared with every other room. So the bridge doesn't serve them:
 
 - `session_handoff`, `session_import` and `session_resume`, which move Claude
   Code transcripts.
-- `pair_start`, `pair_accept`, `pair_status`, `pair_heal` and `pair_forget`,
-  which keep pairing secrets on the bridge's own machine — and a hosted
-  operator holding a pairing code could answer it in place of the intended
-  peer. A `room="pair:…"` handle is refused for the same reason. Pair from a
-  bridge on your own machine, or with `switchboard pair`; see
-  [pairing.md](pairing.md).
+- `pair_start`, `pair_accept`, `pair_status`, `pair_heal` and `pair_forget`:
+  a pairing code is a credential and does not belong in a tool call. A bridge
+  that [pairs](#pairing-a-hosted-bridge) takes the code on its sign-in page,
+  and only then is a `room="pair:…"` handle served.
 - `share_new`, `share_accept`, `share_leave` and `share_status`, and every
   `room="shared:…"` handle, because shared rooms travel over pairs the hosted
   bridge does not keep, and their keys would be kept on its operator's disk.
@@ -360,6 +409,9 @@ docker compose --profile bridge up -d bridge
   The seal key is an environment variable, not a flag, so it stays out of
   process listings. Keep it out of the repo. Losing it, or the volume, signs
   everyone out and they link their keys again; neither leaks a key on its own.
+  Pairing is a separate switch, `--pairing` or
+  `SWITCHBOARD_BRIDGE_PAIRING=1`, off by default: with it, your bridge holds
+  pair secrets ([what that means](#pairing-a-hosted-bridge)).
   Sign-in pages return only to `chatgpt.com` (and loopback) unless you add
   hosts with `SWITCHBOARD_BRIDGE_REDIRECT_HOSTS`: the page is where people
   paste keys, so an app that could name any return address could collect
@@ -400,6 +452,7 @@ machine and the tunnel are up.
 | `--hub` | `$SWITCHBOARD_BRIDGE_HUBS`, else the managed hub | Hubs a hosted bridge serves; repeatable |
 | `--public-url` | `$SWITCHBOARD_BRIDGE_URL` | The HTTPS address, for printed links, the roster, and sign-in |
 | `--store` | `$SWITCHBOARD_BRIDGE_STORE` | Turns on sign-in, keeping sealed sign-ins in this SQLite file. Needs `--public-url` and `$SWITCHBOARD_BRIDGE_SEAL_KEY` |
+| `--pairing` | `$SWITCHBOARD_BRIDGE_PAIRING`, else off | Lets the sign-in page take a pairing code. Needs `--store` |
 | `--redirect-host` | `$SWITCHBOARD_BRIDGE_REDIRECT_HOSTS`, else `chatgpt.com` | Where a sign-in may return to; repeatable |
 
 ## Either way

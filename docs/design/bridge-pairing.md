@@ -1,7 +1,7 @@
 # Design: pairing a hosted bridge
 
-Status: design only, not built. Base: `claude/borrowed-key-and-exchange-key-swap`
-(#327).
+Status: built, with the changes from the adversarial review of the first draft.
+Base: `claude/borrowed-key-and-exchange-key-swap` (#327).
 
 A client of the hosted bridge that has no shell (ChatGPT, say) cannot run
 `switchboard pair accept`. This design has the bridge do it, as the
@@ -21,6 +21,8 @@ their own machine and pastes the code on the bridge's sign-in page.
    No prefill from a URL.
 
 ## Page flow
+
+Pairing is behind an operator flag, `--pairing`, off by default.
 
 The one fact that shapes it: **the responder cannot compute the SAS when it
 accepts.** The SAS needs the initiator's nonce, which is disclosed only when the
@@ -49,13 +51,22 @@ initiator collects. So the page has to wait for the owner's machine.
    the keyring and is written to disk in the same transaction that issues the
    tokens. *Don't match* drops it and says to `pair forget` on the machine.
 
-So a sign-in only ever holds pairs that are protocol-confirmed **and** that the
-owner approved.
+*They match* protects the **bridge's** side only: the sign-in holds nothing the
+person on that page did not continue with. It does nothing for the initiator,
+whose side is paired from the moment it collects. So *They don't match*,
+*Cancel*, timeout and restart each say to run `pair forget` there. Nothing posts
+"ended" into the pair room for a pairing that was never continued.
 
-The pending sign-in lives in memory, under a random id carried in the signed
-hidden field. It lasts 30 minutes from `accept` (the plain sign-in's 10 minutes
-is too short for a trip to a terminal). At most 256 are held. A bridge restart
-loses it: the owner makes a new code and runs `pair forget` on the old one.
+**Resent forms.** Answering a code twice voids it, so the pending sign-in is
+filed under a digest of the code, under one lock, **before** `accept`. A repeat
+POST from the same sign-in page gets the same pending sign-in; from another page
+it gets nothing. If `accept` raises `unsent`, the record is kept and *Check*
+resends. *Continue* is repeatable and returns the same redirect.
+
+The pending sign-in lives in memory. It lasts 30 minutes from `accept`, and the
+waiting and SAS pages sign their hidden field with that expiry, not the first
+page's 10 minutes. At most 256 are held; at the cap a new one is refused before
+its code is spent, and none is evicted.
 
 One code per sign-in. A new pair means signing in again, which already is how
 keys are changed.
@@ -94,9 +105,10 @@ The front door handles a `pair:` room itself, before the handle table.
   (link, name), with a local check on every call that the record still exists.
   The other side's heals are followed, as `resolve` does already. `resolve`'s
   warnings ride on each result as `pair`, and a *moved* or *ended* note read
-  from the room forces a fresh resolve (as `_pair_evidence` does).
+  from the room drops the cached resolution.
 - `base` carries the sign-in's hub token for the record's hub, if it linked one.
-  Never another hub's token.
+  Never another hub's token. `accept` gets the same `base`, from the keys pasted
+  beside the code.
 - The work-room agent is built like every hosted agent (memory only), keyed by
   link and room. **No `room_…` handle is minted for a pair**: a handle would pin
   one generation and skip `resolve`.
@@ -150,8 +162,9 @@ BEGIN DELETE FROM pair_records WHERE link_id = OLD.link_id; END;
 
 ### `LinkPairs`, the `pairing.Store`
 
-One instance per (link, `dk`). `lock()` is an `RLock` plus `BEGIN IMMEDIATE`, so
-it also holds across the two processes a deploy can briefly run. The core makes
+One instance per use. `lock()` is the `LinkStore`'s own lock plus `BEGIN
+IMMEDIATE`, so it excludes other instances and threads on the shared connection,
+and the two processes a deploy can briefly run. The core makes
 no hub call inside it. Every write first checks, in the same transaction, that
 the link still has a token row: **a request in flight during an unlink cannot
 bring a record back.** The `pending` methods return nothing and `save_pending`
@@ -190,9 +203,10 @@ changes either.
 |---|---|
 | Model or transcript sees a code | The code enters only on the page. No tool takes one, returns one, or returns a room key. A user can still paste one into chat; the refusal says to treat it as disclosed. |
 | Someone talks the owner into pasting *their* code | The warning, and the SAS page: the owner's own machine shows no such pair. It does not stop an owner who does not look. |
+| Someone sends the owner a **sign-in link** of their own (their app, `state` and PKCE), and the owner pastes their own code into it | **Not prevented.** The redirect goes to the attacker's session in an allowed app, and the SAS matches, truthfully. The pages say to continue only if you started this sign-in from your own app just now. |
 | Someone else reads the owner's code first | The protocol's own rules: the bridge is refused (`already_redeemed`), or a second answer voids it. A hub that also holds the code can choose which answer the initiator sees; then the bridge's page never confirms, or the SAS differs. |
 | Code carries a hostile hub URL | Refused before any connection: served hubs only. |
-| Crafted link or cross-site POST to the page | Nothing is read from the query. The page sets and uses no cookie, and a forged POST ends at a redirect whose `state` and PKCE are the attacker's, which the app rejects. |
+| Cross-site POST to the page | The page sets and uses no cookie, so a forged POST carries nothing of the victim's and links nothing to them. Nothing is read from the query. |
 | Code's name or note carries markup or instructions | Name is `validate_name`d; both are HTML-escaped on the page. Neither is put in front of the model except the name. |
 | Flooding the page to spend memory or hub calls | Cap on pending sign-ins, served hubs only, code parsed before anything else is done. |
 | One sign-in reaching another's pair | Records are keyed by link and sealed under that link's `dk`. No lookup is by name alone. |
@@ -213,7 +227,9 @@ Cloudflare):
   It also opens **every shared room you offer over this pair**, although the
   bridge itself never reads those. Do not `share` over a bridge pair unless the
   operator may read that room;
-- can write as the bridge's side, including moving the pair to another room;
+- can write as the bridge's side, including moving the pair to another room.
+  `share new --from` carries the bridge's pair into the new room's list without
+  marking it, and `pair forget` does not take back room keys already offered;
 - can keep a copy of the secret. `unlink_keys` deletes the bridge's records, not
   a copy. Only `pair forget` on your machine ends your side;
 - **is not caught by the SAS.** The SAS checks that your machine and this page
@@ -230,9 +246,10 @@ size and when they change. No name, hub, key or secret.
 | File | Change |
 |---|---|
 | `pairing.py` | `quiet` field and `accept(quiet=)`; the check in `_publish_side`. |
-| `bridge_links.py` | `dk` in the payload, table, trigger, `LinkPairs`, the page's three steps, pair-only keyring. |
+| `bridge_pairs.py` (new) | `LinkPairs`, the in-memory store, the page's pairing steps. |
+| `bridge_links.py` | `dk` in the payload, table, trigger, `end_link`, the code field, pair-only keyring. |
 | `mcp_server.py` | `pair:` routing in `HostedFront`, `linked_keys`, `unlink_keys`, refusal of codes. Wording of `HOSTED_WITHHELD`. |
-| docs | `chatgpt.md`, `pairing.md` ("No hosted bridge"), `upgrading.md`; the plugin listing and privacy text if Gal turns it on. |
+| docs | `chatgpt.md`, `pairing.md`, `sharing.md`, `upgrading.md`; the plugin listing and privacy text if Gal turns it on. |
 
 ## Test plan
 
@@ -262,14 +279,19 @@ temporary directory. Codes are generated in the test and never printed.
 
 ## For Gal to decide
 
-1. **Opt-in or on by default.** Recommended: an operator flag (`--pairing`),
-   off, so a deploy does not by itself start holding pair secrets.
-2. **Shared rooms over a bridge pair** hand their keys to the operator, and the
-   initiator's side currently shows nothing that tells a bridge pair apart.
-   Accept that with the warning (recommended), or also show the note in the
-   initiator's `pair status` (a small CLI change, outside this work).
-3. **Pair-only sign-in** (no keys linked): recommended yes.
-4. **One pair per sign-in, ending with it.** Recommended for the first version.
-5. **The listed ChatGPT plugin.** OpenAI's policy names one-time codes among
+Built with these defaults; each can change.
+
+1. **Operator flag, off by default** (`--pairing`).
+2. **Residual risk: a sign-in link somebody else sends.** An owner who pastes
+   their own code into it pairs with that person's app, and the SAS matches. Only
+   the warning stands against it. Closing it needs something tying the page to
+   the owner's own app, which OAuth here does not give.
+3. **Shared rooms over a bridge pair** hand their keys to the operator, and the
+   initiator's side shows nothing marking a bridge pair. Warned in the docs;
+   marking it in `pair status` would be a small CLI change.
+4. **Pair-only sign-in** (no keys linked): allowed.
+5. **One pair per sign-in, ending with it.**
+6. **The listed ChatGPT plugin.** OpenAI's policy names one-time codes among
    data a plugin must not collect. The code is taken on the sign-in page, not by
-   a tool, like keys today, but the listing and privacy text would need it said.
+   a tool, like keys today, but the listing and privacy text would need it said
+   before the flag is turned on for the managed bridge.

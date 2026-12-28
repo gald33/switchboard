@@ -266,11 +266,11 @@ the subcommand as well as before it.
 
 ## Two agents over MCP
 
-This is the bridge on the agent's own machine. The hosted bridge withholds
-every `pair_*` tool and refuses `pair:` handles (see
-[chatgpt.md](chatgpt.md#what-it-withholds)): a hosted operator holding a code
-could answer it in place of the intended peer, and a pair store is a directory
-of secrets on whoever's disk the bridge runs on.
+This is the bridge on the agent's own machine. The hosted bridge serves no
+`pair_*` tool. One whose operator turned pairing on takes a code on its sign-in
+page instead, as the responder
+([chatgpt.md](chatgpt.md#pairing-a-hosted-bridge)); one end of that pair is the
+operator's.
 
 ```
 pair_start   name="laptop-cloud" note="the laptop, ~/src/api"
@@ -664,8 +664,11 @@ Stated as plainly as the rest of the docs state theirs:
 - **No agent ids across the pair.** A cloud session's id changes every
   session, so the two sides find each other on the `pair` channel, not by
   `dm`. A DM needs an id read off a message's `from`, as in a side channel.
-- **No hosted bridge.** Pairing writes secrets to the disk it runs on, so it
-  runs on your machines only.
+- **A hosted bridge is a third party.** Where one pairs at all (off by
+  default), its operator holds the pair secret, and with it every room of the
+  pair and every shared room offered over it
+  ([chatgpt.md](chatgpt.md#pairing-a-hosted-bridge)). For a pair between your
+  own machines only, run switchboard on both.
 
 ## What the hub sees
 
@@ -826,7 +829,7 @@ bridge even if the process that found out died before it could say so;
 | `upgrade` | the other side moved the pair on with a healing strategy this release does not know | upgrade agent-switchboard here |
 | `disabled` | `SWITCHBOARD_PAIRS` is the empty string on this machine | unset it, or point it at a directory |
 | `store` | the pair store could not be read or written (a full disk, a read-only directory) — from the MCP bridge, the CLI's `pair` commands and `--room pair:<name>`. It holds the only copy of each pair secret, so nothing was overwritten | make the directory in `SWITCHBOARD_PAIRS` (default `~/.switchboard/pairs`) writable by this user, with space left |
-| `withheld` | a hosted bridge was asked to pair (any `pair_*` tool), or to reach a `pair:` room | pair from a bridge on your own machine, or with `switchboard pair` |
+| `withheld` | a hosted bridge was asked to pair with a `pair_*` tool, or to reach a `pair:` room while it does not pair | pair on its sign-in page if it pairs, else from a bridge on your own machine, or with `switchboard pair` |
 | `unknown` | no pair by that name on this machine | `pair status` lists them |
 | `error` | a `pair status` row that failed for a reason with no state of its own — an unreadable file, say | its `error` says what; the other rows are unaffected |
 
