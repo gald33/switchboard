@@ -432,3 +432,47 @@ falling back to one. Don't hand-edit the mode into
 `docker-compose.yml` itself — that file is meant to stay identical to
 `origin/main` so an automated pull never has local changes to stomp on or
 conflict with.
+
+## Limiting what the runner runs
+
+`deploy/runner-job-started.sh` is a job-started hook for the self-hosted
+runner. It lets a job go ahead only for a push to `main`, or a manual run on
+`main`, of this repository, and otherwise stops the job before its first step.
+It lives on the host, so a change to a workflow file does not remove it. **It
+does nothing until installed there.**
+
+```bash
+sudo install -D -o root -g root -m 0755 deploy/runner-job-started.sh \
+  /usr/local/lib/switchboard-runner/job-started.sh
+cd /opt/switchboard-runner   # the runner's own directory
+echo 'ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/switchboard-runner/job-started.sh' >> .env
+sudo ./svc.sh stop && sudo ./svc.sh start
+```
+
+Then check it, because a wrong path or an unrestarted service leaves jobs
+running as before. On a throwaway branch, add this and push it:
+
+```yaml
+# .github/workflows/runner-check.yml
+on: {push: {branches: [runner-check]}}
+jobs:
+  check:
+    runs-on: [self-hosted, linux, x64, switchboard]
+    steps:
+      - if: always()
+        run: echo this must not appear
+```
+
+The log should show "Refused" and the echo should not run. A refused job shows
+as failed, possibly with a note that the runner was lost. Delete the branch
+afterwards.
+
+What it does not cover:
+
+- Anything already on `main`, including what anyone who can push there adds.
+- A host that is already compromised. Allowed jobs run as the runner user, who
+  can use Docker and edit the runner's `.env`.
+- Other runners on the same host, unless the hook is installed in each.
+- Queueing: a refused job still reaches the runner and occupies it briefly.
+- Future runner versions. It relies on the hook being a direct child of the
+  runner's worker process, as it is in the runner's source today.
