@@ -36,6 +36,17 @@ jobs:
   deploy:
     runs-on: [self-hosted, linux, x64, switchboard]
     timeout-minutes: 20
+    # The host has no SSH host key for github.com, so a checkout with an SSH
+    # remote cannot fetch. The repository is public: read it over HTTPS, for
+    # this job only. These reach every git command below, deploy.sh's included,
+    # and change nothing in the host's configuration.
+    env:
+      GIT_CONFIG_COUNT: "2"
+      GIT_CONFIG_KEY_0: url.https://github.com/.insteadOf
+      GIT_CONFIG_VALUE_0: "git@github.com:"
+      GIT_CONFIG_KEY_1: url.https://github.com/.insteadOf
+      GIT_CONFIG_VALUE_1: ssh://git@github.com/
+      GIT_TERMINAL_PROMPT: "0"
     steps:
       - name: Run deploy script against the working copy the runner already has
         run: |
@@ -59,7 +70,12 @@ jobs:
           # It filters untargeted scanning at a string compare. It is not a
           # perimeter — anyone reading the repo has it — so nothing else should
           # be built on top of it.
-          git fetch --quiet origin main
+          if ! git fetch --quiet origin main; then
+            # Only the two usual SSH forms are rewritten (see `env` above).
+            echo "ERROR: could not fetch. origin reads as:" >&2
+            git ls-remote --get-url origin | sed 's#//[^/@]*@#//#' >&2
+            exit 1
+          fi
           SWITCHBOARD_TOKEN="$(git show origin/main:src/switchboard/config.py \
             | sed -n 's/^MANAGED_HUB_TOKEN = "\([^"]*\)".*/\1/p' | head -1)"
           if [ -z "$SWITCHBOARD_TOKEN" ]; then
