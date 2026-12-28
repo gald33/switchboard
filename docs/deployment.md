@@ -411,16 +411,34 @@ bottleneck at this scale.
 
 ## Continuous deployment
 
-`scripts/deploy.sh` automates an update-in-place: pre-flight check for local
-drift, fast-forward to `origin/main`, rebuild tagged by commit (so a rollback
-has an actual image to go back to, not just source), a standalone sanity
-check on the new image before it touches the running container, cutover, and
-a `/health` verification. Run it by hand, or wire it to
-`.github/workflows/deploy.yml`, which fires it on every push to `main` from a
-self-hosted runner — see that file's header comment for the one-time runner
-registration step. Nothing about the workflow is switchboard-specific: it
-just needs a runner with Docker and a checkout of this repo somewhere
-(`SWITCHBOARD_DEPLOY_DIR`, default `~/switchboard`).
+On the managed host a systemd timer runs `deploy/host_deploy.py` every five
+minutes, in the checkout the running hub was started from. Nothing on GitHub
+runs anything there: the host reads `main` over HTTPS.
+
+- **Hub.** It deploys when the running image was not built from the current
+  `src/`, `Dockerfile`, `docker-compose.yml` and `pyproject.toml`: preflight,
+  fast-forward, build tagged by commit, start the new image once on its own,
+  cut over, check `/health`. If that fails, the old image and checkout are put
+  back.
+- **Bridge.** Then the pin below.
+- **A failed deploy is not repeated** until `main` changes what it would
+  deploy. The unit stays failed; delete `.git/deploy-failed-hub` or
+  `-bridge` in the checkout to try again. While the hub's is failing, the
+  bridge waits too.
+- **Seeing it.** `journalctl -u switchboard-deploy` says "deployed",
+  "nothing to deploy" or why not, and `systemctl --failed` lists a failure.
+  Nothing outside the host is told.
+- It runs what is on `main` as a user who can use Docker, so who may push to
+  `main` is who may run code on the host.
+
+To set it up, from the checkout, as that user:
+
+```bash
+python3 deploy/host_deploy.py      # once, by hand, and read what it says
+sudo sh deploy/install-timer.sh
+```
+
+`scripts/deploy.sh` remains for a deploy by hand on any other host.
 
 Auth mode (`SWITCHBOARD_TOKEN`) lives entirely in `.env`, which is gitignored
 and untouched by `git fetch`/`checkout`. There is one mode now: an optional
@@ -432,3 +450,20 @@ falling back to one. Don't hand-edit the mode into
 `docker-compose.yml` itself — that file is meant to stay identical to
 `origin/main` so an automated pull never has local changes to stomp on or
 conflict with.
+
+## The hosted bridge
+
+`deploy/bridge-image.env` names the image production runs, by digest, with the
+commit it was built from. Merging a change to it into `main` deploys it, from
+the same timer as the hub. Check both values against the `bridge.yml` run
+before approving.
+
+`deploy/bridge_deploy.py` changes only `BRIDGE_IMAGE` in the `.env` the running
+bridge was started from, and only after checking that a restart would change
+nothing else. It keeps one copy of `.env` (`.env.bak.bridge`) and one of the
+sign-in database (`<store>.before-deploy`, on its volume). If the new bridge
+does not answer and describe itself as the pinned image, or stops answering at
+its public address, the old `.env` and image are put back. A restart drops the agents the bridge holds in memory;
+linked sign-ins stay.
+
+To go back by hand, merge the previous digest and commit into the pin file.

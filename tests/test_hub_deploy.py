@@ -1,4 +1,4 @@
-"""The hub deploy's preflight, and that its public log carries no hub log lines."""
+"""The hub deploy's preflight."""
 
 from __future__ import annotations
 
@@ -39,10 +39,3 @@ def test_another_checkout_or_env_is_refused_without_values(tmp_path):
     found = hub_preflight.problems(*_host(tmp_path, SWITCHBOARD_DB="hunter2"),
                                    str(tmp_path))
     assert "SWITCHBOARD_DB" in found[0] and "hunter2" not in found[0]
-
-
-def test_hub_log_lines_stay_out_of_the_workflow_log():
-    workflow = (ROOT / ".github" / "workflows" / "deploy.yml").read_text()
-    assert "export -f docker" in workflow and "set -o pipefail" in workflow
-    assert "| sed -u '/HTTP\\/[0-9]/d'" in workflow
-    assert "docker logs" not in (ROOT / "scripts" / "deploy.sh").read_text()

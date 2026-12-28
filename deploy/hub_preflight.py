@@ -2,7 +2,7 @@
 """Refuse a hub deploy from anything but the checkout serving the hub.
 
 Run in the checkout about to be deployed from, with the environment the deploy
-will use. Prints names of variables, never their values: the log is public.
+will use. Prints names of variables, never their values.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import sys
 
 CONTAINER = "switchboard"
 SERVICE = "switchboard"
-#: The workflow sets this from the commit being deployed, so it may change.
+#: Set from the commit being deployed, so it may change.
 MAY_CHANGE = {"SWITCHBOARD_TOKEN"}
 
 

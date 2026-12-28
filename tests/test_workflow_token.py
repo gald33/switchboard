@@ -1,8 +1,8 @@
-"""One definition of the managed hub's token, and two workflows that read it.
+"""One definition of the managed hub's token, and the two things that read it.
 
-`deploy.yml` starts the hub with `MANAGED_HUB_TOKEN`, and `ci.yml` announces
-each run with it. Both pull the value out of `config.py` with the same `sed`
-rather than restating it, because a second copy is a copy that can go stale:
+`deploy/host_deploy.py` starts the hub with `MANAGED_HUB_TOKEN`, and `ci.yml` announces
+each run with it. Both pull the value out of `config.py` with the same
+expression rather than restating it, because a second copy is a copy that can go stale:
 CI carried a private one in `secrets.SWITCHBOARD_TOKEN`, the hub's token moved,
 and the announce 401'd for a day inside a green build (#96).
 
@@ -23,10 +23,10 @@ from switchboard.config import MANAGED_HUB_TOKEN, MANAGED_HUB_URL
 
 ROOT = Path(__file__).resolve().parent.parent
 CI = ROOT / ".github" / "workflows" / "ci.yml"
-DEPLOY = ROOT / ".github" / "workflows" / "deploy.yml"
+DEPLOY = ROOT / "deploy" / "host_deploy.py"
 
 #: The Python spelling of `sed -n 's/^MANAGED_HUB_TOKEN = "\\([^"]*\\)".*/\\1/p'`,
-#: which is what both workflows run.
+#: which is what CI runs; the deploy script matches the same line.
 EXTRACT = re.compile(r'^MANAGED_HUB_TOKEN = "([^"]*)"', re.MULTILINE)
 
 
@@ -39,12 +39,12 @@ def test_the_workflows_sed_finds_the_token() -> None:
 
 
 def test_the_token_is_not_empty() -> None:
-    # An empty match is the dangerous outcome, not a missing one: deploy.yml
-    # guards on it, but a hub started with no token admits every caller.
+    # An empty match is the dangerous outcome, not a missing one: the deploy script
+    # refuses it, but a hub started with no token admits every caller.
     assert MANAGED_HUB_TOKEN
 
 
-def test_both_workflows_read_the_token_rather_than_restating_it() -> None:
+def test_both_read_the_token_rather_than_restating_it() -> None:
     for path in (CI, DEPLOY):
         text = path.read_text()
         assert "MANAGED_HUB_TOKEN" in text, f"{path.name} should read the constant"
