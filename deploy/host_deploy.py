@@ -16,7 +16,6 @@ import fcntl
 import json
 import os
 import re
-import signal
 import sys
 import time
 import urllib.request
@@ -43,10 +42,10 @@ def failed_marker(part: str) -> Path:
     return Path(".git") / f"deploy-failed-{part}"
 
 
-def failed_before(part: str, target: str) -> None:
+def failed_before(part: str, what: str) -> None:
     marker = failed_marker(part)
-    if marker.exists() and marker.read_text().strip() == target:
-        raise Refused(f"{part}: deploying {target} failed before and is not retried; "
+    if marker.exists() and marker.read_text().strip() == what:
+        raise Refused(f"{part}: this has failed to deploy before and is not retried; "
                       f"delete {marker} to try again")
 
 
@@ -81,6 +80,11 @@ def same_sources(commit: str, target: str) -> bool:
     return True
 
 
+def sources(commit: str) -> str:
+    """What the hub's image and container are made from, as of `commit`."""
+    return git("ls-tree", commit, "--", *HUB_PATHS)
+
+
 def healthy(image_id: str) -> bool:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.monotonic() + HEALTH_SECONDS
@@ -110,7 +114,8 @@ def deploy_hub(target: str) -> None:
     if any(same_sources(commit, target) for commit in built_from(old.get("RepoTags") or [])):
         say("hub: nothing to deploy")
         return
-    failed_before("hub", target)
+    failed = sources(target)
+    failed_before("hub", failed)
 
     # The managed hub runs with the token published in the source.
     found = re.search(r'^MANAGED_HUB_TOKEN = "([^"]*)"',
@@ -139,15 +144,19 @@ def deploy_hub(target: str) -> None:
         if not healthy(new_id):
             raise Refused("hub: the new container is not healthy")
     except BaseException:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        bridge_deploy.ignore_signals()
         say("hub: rolling back")
-        failed_marker("hub").write_text(target + "\n")
-        run(["docker", "tag", old_id, f"{IMAGE}:latest"], what="restoring the old image")
-        git("reset", "--quiet", "--keep", old_head)
-        compose("up", "-d", "--no-build", HUB)
-        say("hub: rolled back" if healthy(old_id) else
-            "hub: ROLLBACK FAILED. The hub needs a person.")
+        try:
+            run(["docker", "tag", old_id, f"{IMAGE}:latest"], what="restoring the old image")
+            try:
+                git("reset", "--quiet", "--keep", old_head)
+            finally:
+                compose("up", "-d", "--no-build", HUB)
+                say("hub: rolled back" if healthy(old_id) else
+                    "hub: ROLLBACK FAILED. The hub needs a person.")
+        finally:
+            # Last: a marker that cannot be written must not stop the way back.
+            failed_marker("hub").write_text(failed + "\n")
         raise
     say(f"hub: deployed {target[:12]}")
 
@@ -175,7 +184,7 @@ def deploy_bridge() -> None:
 
 def main() -> int:
     os.chdir(Path(__file__).resolve().parents[1])
-    signal.signal(signal.SIGTERM, bridge_deploy.interrupted)
+    bridge_deploy.catch_signals()
     # Read the public repository over HTTPS, whatever form origin takes.
     os.environ.update({
         "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "2",

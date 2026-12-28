@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -21,7 +22,7 @@ def deploy(monkeypatch):
                                                   ROOT / "deploy" / "host_deploy.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    monkeypatch.setattr(module.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(module.bridge_deploy, "ignore_signals", lambda: None)
     return module
 
 
@@ -113,9 +114,40 @@ def test_a_bad_deploy_is_undone_and_not_repeated(deploy, checkout, monkeypatch, 
     assert docker.running == "old" and _git("rev-parse", "HEAD") == old
     assert "rolled back" in capsys.readouterr().out
     docker.calls.clear()
+    # A later commit that leaves the hub's sources alone is the same deploy.
+    _git("reset", "-q", "--hard", new)
+    Path("README").write_text("docs after the break\n")
+    _git("commit", "-qam", "docs")
+    later = _git("rev-parse", "HEAD")
+    _git("reset", "-q", "--hard", old)
     with pytest.raises(deploy.Refused, match="not retried"):
-        deploy.deploy_hub(new)
+        deploy.deploy_hub(later)
     assert docker.calls == []
+
+
+def test_the_way_back_does_not_wait_for_the_marker(deploy, checkout, monkeypatch):
+    old, new = checkout
+    docker = _Docker(deploy, old, healthy_new=False)
+    docker.install(monkeypatch)
+    monkeypatch.setattr(deploy, "failed_marker", lambda part: Path("no/such/dir"))
+    with pytest.raises(OSError):
+        deploy.deploy_hub(new)
+    assert docker.running == "old" and _git("rev-parse", "HEAD") == old
+
+
+def test_a_hangup_unwinds_and_a_dead_terminal_does_not_stop_it(deploy, monkeypatch):
+    caught = {}
+    monkeypatch.setattr(deploy.bridge_deploy.signal, "signal",
+                        lambda number, handler: caught.__setitem__(number, handler))
+    deploy.bridge_deploy.catch_signals()
+    with pytest.raises(KeyboardInterrupt):
+        caught[signal.SIGHUP]()
+
+    def gone(*args, **kwargs):
+        raise OSError("terminal gone")
+
+    monkeypatch.setattr("builtins.print", gone)
+    deploy.say("still going")
 
 
 def test_only_a_clean_main_of_this_repository_is_deployed(deploy, checkout, monkeypatch):

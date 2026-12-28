@@ -48,7 +48,28 @@ class Refused(Exception):
 
 
 def say(text: str) -> None:
-    print(text, flush=True)
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass  # the terminal is gone; a rollback must go on
+
+
+def interrupted(*_: object) -> None:
+    raise KeyboardInterrupt
+
+
+def catch_signals() -> None:
+    """A stop, or a terminal that hangs up, unwinds through the rollback."""
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), interrupted)
+
+
+def ignore_signals() -> None:
+    """A second signal must not stop the way back."""
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), signal.SIG_IGN)
 
 
 def parse_pin(text: str) -> tuple[str, str]:
@@ -311,17 +332,15 @@ def deploy(host: Host, target: str, commit: str, on_rollback=lambda: None) -> No
             raise Refused("the public address answered before the cutover and does not "
                           "report the new commit after it")
     except BaseException:
-        # A second signal must not stop the way back.
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        ignore_signals()
         say("Rolling back.")
-        on_rollback()
-        host.env_file.write_bytes(original)
         try:
+            host.env_file.write_bytes(original)
             roll_back(host, old_id, old_reference, before)
         except Exception as exc:  # noqa: BLE001 - say so, whatever it was
             say(f"ROLLBACK FAILED ({type(exc).__name__}). The bridge needs a person: "
                 f"previous image {old_reference}.")
+        on_rollback()
         raise
     say(f"Deployed {target}, commit {commit}.")
 
@@ -352,12 +371,8 @@ def public_healthy(host: Host, commit: str) -> bool:
     return False
 
 
-def interrupted(*_: object) -> None:
-    raise KeyboardInterrupt
-
-
 def main(argv: list[str]) -> int:
-    signal.signal(signal.SIGTERM, interrupted)
+    catch_signals()
     try:
         target, commit = parse_pin(Path(argv[0]).read_text())
         deploy(Host(), target, commit)

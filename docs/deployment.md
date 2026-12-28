@@ -422,21 +422,27 @@ runs anything there: the host reads `main` over HTTPS.
   back.
 - **Bridge.** Then the pin below.
 - **A failed deploy is not repeated** until `main` changes what it would
-  deploy. The unit stays failed; delete `.git/deploy-failed-hub` or
-  `-bridge` in the checkout to try again. While the hub's is failing, the
-  bridge waits too.
+  deploy: the hub's sources, or the bridge's pin. Delete
+  `.git/deploy-failed-hub` or `-bridge` in the checkout to try again. While
+  the hub's is failing, the checkout stays where it was and the bridge waits.
 - **Seeing it.** `journalctl -u switchboard-deploy` says "deployed",
   "nothing to deploy" or why not, and `systemctl --failed` lists a failure.
-  Nothing outside the host is told.
-- It runs what is on `main` as a user who can use Docker, so who may push to
-  `main` is who may run code on the host.
+  Failures show only there: nothing outside the host is told.
+- **If the script on `main` is broken** it cannot fetch its own fix. In the
+  checkout, pull by hand, then run it:
+  `git pull --ff-only https://github.com/gald33/switchboard main`
 
 To set it up, from the checkout, as that user:
 
 ```bash
+git log -1                         # the commit you mean to run
 python3 deploy/host_deploy.py      # once, by hand, and read what it says
 sudo sh deploy/install-timer.sh
 ```
+
+A first run in which the bridge's checks refuse exits 1, even with the hub
+deployed, so chained commands stop before the timer. Fix what it names and run
+it again.
 
 `scripts/deploy.sh` remains for a deploy by hand on any other host.
 
