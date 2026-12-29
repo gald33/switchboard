@@ -27,6 +27,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import QueryParams
 
 from . import __version__, rooms, writekey
 from .auth import Perimeter
@@ -72,18 +73,27 @@ MAX_BODY_BYTES = 32 * 1024 * 1024
 #: The same for a blackboard write, which is larger because a session handoff
 #: puts a whole compressed transcript on the board as one value.
 MAX_BOARD_BODY_BYTES = 64 * 1024 * 1024
-#: The same for every other route, none of which carries content. Also the size
-#: above which a message or board write takes one of the slots below.
+#: The same for every other route, none of which carries content. A body or a
+#: response over this size is "large": it takes a turn from the limits below,
+#: and a write that large is not echoed back to whoever sent it.
 MAX_OTHER_BODY_BYTES = 1024 * 1024
 #: The most JSON values and containers one body may hold, counted by the `,`,
 #: `{` and `[` outside its strings. Byte limits alone do not say how much work a
 #: body is to parse; text, however long, counts as one value.
 MAX_BODY_VALUES = 1_000_000
-#: How many bodies over `MAX_OTHER_BODY_BYTES` are handled at once, how long
-#: another waits for a turn, and how long one with a turn has to finish arriving.
+#: How many large bodies are handled at once, how long another waits for a turn,
+#: and when a caller turned away is told to come back.
 MAX_LARGE_BODIES = 2
-LARGE_BODY_WAIT_SECONDS = 10.0
-LARGE_BODY_UPLOAD_SECONDS = 120.0
+LARGE_BODY_WAIT_SECONDS = 15.0
+RETRY_AFTER_SECONDS = 5.0
+#: How many large responses to reads are sent at once.
+MAX_LARGE_RESPONSES = 4
+#: The slowest a request body may arrive, or a large response be taken, and how
+#: long either may make no progress at all. A rate rather than a total time, so
+#: a big transfer on an ordinary connection is not cut off for being big.
+MIN_TRANSFER_BYTES_PER_SECOND = 128 * 1024
+TRANSFER_GRACE_SECONDS = 10.0
+_SEND_CHUNK_BYTES = 64 * 1024
 
 
 def iso(ts: float | None) -> str | None:
@@ -305,17 +315,49 @@ def _too_large(detail: str, limit: int) -> JSONResponse:
     )
 
 
+def _busy(work_class: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={"error": "busy", "work_class": work_class,
+                 "retry_after": RETRY_AFTER_SECONDS},
+        headers={"Retry-After": str(int(RETRY_AFTER_SECONDS) or 1)},
+    )
+
+
+class _Pace:
+    """The time a transfer has left before it counts as too slow.
+
+    Each byte moved earns time at the minimum rate, never more than the grace
+    ahead, so a fast start cannot be spent on stalling later.
+    """
+
+    def __init__(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._until = self._loop.time() + TRANSFER_GRACE_SECONDS
+
+    def moved(self, size: int) -> None:
+        self._until = min(
+            self._until + size / MIN_TRANSFER_BYTES_PER_SECOND,
+            self._loop.time() + TRANSFER_GRACE_SECONDS,
+        )
+
+    async def allow(self, step: Any) -> Any:
+        """Await `step`, or raise `asyncio.TimeoutError` when time runs out."""
+        return await asyncio.wait_for(step, self._until - self._loop.time())
+
+
 class _BodyLimit:
     """Bound what a request body can cost before any handler sees it.
 
-    Three bounds: its bytes, the values it holds, and how many large ones are
-    handled at once. Bytes are counted as they arrive, because a chunked request
-    declares no length and a declared one is only a claim. A declared length
-    already over the limit is refused without reading anything.
+    Its bytes, the values it holds, how slowly it may arrive, and how many large
+    ones are handled at once. Bytes are counted as they arrive, because a chunked
+    request declares no length and a declared one is only a claim. A declared
+    length already over the limit is refused without reading anything.
     """
 
-    def __init__(self, app: Any) -> None:
+    def __init__(self, app: Any, admits: Callable[[Any], bool]) -> None:
         self.app = app
+        self._admits = admits
         self._slots = asyncio.Semaphore(MAX_LARGE_BODIES)
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
@@ -331,7 +373,8 @@ class _BodyLimit:
         else:
             limit = MAX_OTHER_BODY_BYTES
         over = f"request body is over the {limit}-byte limit"
-        declared = dict(scope["headers"]).get(b"content-length", b"")
+        headers = dict(scope["headers"])
+        declared = headers.get(b"content-length", b"")
         if declared.isdigit() and int(declared) > limit:
             await _too_large(over, limit)(scope, receive, send)
             return
@@ -345,14 +388,16 @@ class _BodyLimit:
                 self._slots.release()
 
         async def answer(message: Any) -> None:
-            # The turn ends when the work does, not when a slow reader has
-            # taken the whole response.
+            # The turn ends when the work does. Sending is bounded separately.
             if message["type"] == "http.response.start":
                 release()
             await send(message)
 
-        loop = asyncio.get_running_loop()
-        deadline = 0.0
+        async def refuse(response: JSONResponse) -> None:
+            release()
+            await response(scope, receive, send)
+
+        pace = _Pace()
         # One buffer, not a list of messages: each message kept would cost far
         # more than its bytes when the chunks are small.
         body = bytearray()
@@ -360,53 +405,54 @@ class _BodyLimit:
         interrupted: list[Any] = []
         try:
             while more:
-                if holding:
-                    try:
-                        message = await asyncio.wait_for(receive(), deadline - loop.time())
-                    except asyncio.TimeoutError:
-                        release()
-                        await JSONResponse(
-                            status_code=408,
-                            content={"error": "timeout",
-                                     "detail": "request body took too long to arrive"},
-                        )(scope, receive, send)
-                        return
-                else:
-                    message = await receive()
+                try:
+                    message = await pace.allow(receive())
+                except asyncio.TimeoutError:
+                    await refuse(JSONResponse(
+                        status_code=408,
+                        content={"error": "timeout",
+                                 "detail": "request body arrived too slowly"},
+                    ))
+                    return
                 if message["type"] != "http.request":
                     interrupted.append(message)
                     break
-                body += message.get("body", b"")
+                chunk = message.get("body", b"")
+                body += chunk
+                pace.moved(len(chunk))
                 if len(body) > limit:
-                    release()
-                    await _too_large(over, limit)(scope, receive, send)
+                    await refuse(_too_large(over, limit))
                     return
                 more = message.get("more_body", False)
                 # Taken once the bytes are here, never on a declared length, so
                 # a turn costs its holder an upload.
                 if not holding and len(body) > MAX_OTHER_BODY_BYTES:
+                    # The route checks this again. Asked here too so that a
+                    # caller it would turn away never holds a turn.
+                    if not self._admits(headers.get(b"authorization")):
+                        await refuse(JSONResponse(
+                            status_code=401,
+                            content={"detail": "invalid or missing bearer token"},
+                        ))
+                        return
                     try:
                         await asyncio.wait_for(
                             self._slots.acquire(), LARGE_BODY_WAIT_SECONDS
                         )
                     except asyncio.TimeoutError:
-                        await JSONResponse(
-                            status_code=429,
-                            content={"error": "busy", "work_class": "large_body",
-                                     "retry_after": LARGE_BODY_WAIT_SECONDS},
-                            headers={"Retry-After": str(int(LARGE_BODY_WAIT_SECONDS) or 1)},
-                        )(scope, receive, send)
+                        await refuse(_busy("large_body"))
                         return
                     holding = True
-                    deadline = loop.time() + LARGE_BODY_UPLOAD_SECONDS
+                    scope["switchboard.large_body"] = True
+                    # Waiting for the turn was not the caller being slow.
+                    pace = _Pace()
             whole = bytes(body)
             del body
             if _holds_more_values_than(whole, MAX_BODY_VALUES):
-                release()
-                await _too_large(
+                await refuse(_too_large(
                     f"request body holds more than {MAX_BODY_VALUES} JSON values",
                     MAX_BODY_VALUES,
-                )(scope, receive, send)
+                ))
                 return
             pending = deque(
                 [{"type": "http.request", "body": whole, "more_body": more}, *interrupted]
@@ -419,6 +465,80 @@ class _BodyLimit:
             await self.app(scope, replay, answer)
         finally:
             release()
+
+
+class _ResponseLimit:
+    """Bound what large responses can hold while they are being sent.
+
+    Outermost, so that what it waits on is the server's own send. A response is
+    handed over in pieces at no less than the minimum rate, and one that falls
+    behind is abandoned, which closes the connection.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+        self._sending = 0
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        large = done = False
+        pace: _Pace | None = None
+
+        def refusable() -> bool:
+            # Only a read that changes nothing can be asked for again. An inbox
+            # read has moved its cursor unless it was a peek.
+            if scope["method"] != "GET":
+                return False
+            if not scope["path"].endswith("/inbox"):
+                return True
+            return QueryParams(scope["query_string"]).get("peek", "").lower() in (
+                "1", "true", "on", "yes")
+
+        async def bounded(message: Any) -> None:
+            nonlocal large, done, pace
+            if done:
+                return
+            if message["type"] == "http.response.start":
+                headers = dict(message.get("headers", []))
+                if int(headers.get(b"content-length", 0)) > MAX_OTHER_BODY_BYTES:
+                    if self._sending >= MAX_LARGE_RESPONSES and refusable():
+                        done = True
+                        refusal = _busy("large_response")
+                        # Keep what lets a browser read the refusal.
+                        refusal.raw_headers.extend(
+                            (name, value) for name, value in message["headers"]
+                            if name.startswith(b"access-control-") or name == b"vary"
+                        )
+                        await refusal(scope, receive, send)
+                        return
+                    self._sending += 1
+                    large = True
+                await send(message)
+                return
+            if not large or message["type"] != "http.response.body":
+                await send(message)
+                return
+            pace = pace or _Pace()
+            body = message.get("body", b"")
+            more = message.get("more_body", False)
+            for start in range(0, max(len(body), 1), _SEND_CHUNK_BYTES):
+                piece = body[start:start + _SEND_CHUNK_BYTES]
+                last = start + _SEND_CHUNK_BYTES >= len(body)
+                try:
+                    await pace.allow(send({"type": "http.response.body", "body": piece,
+                                           "more_body": more or not last}))
+                except asyncio.TimeoutError:
+                    done = True
+                    return
+                pace.moved(len(piece))
+
+        try:
+            await self.app(scope, receive, bounded)
+        finally:
+            if large:
+                self._sending -= 1
 
 
 # --- app --------------------------------------------------------------------
@@ -487,6 +607,12 @@ def create_app(
                     return payload["workspace"]
         return None
 
+    def admits(authorization: str | None) -> bool:
+        token = None
+        if authorization and authorization.startswith("Bearer "):
+            token = authorization[len("Bearer "):]
+        return perimeter.admits(token)
+
     async def require_admission(
         authorization: str | None = Header(default=None)
     ) -> None:
@@ -504,10 +630,7 @@ def create_app(
         caller may *write* a room — is `require_writer` below, and it is
         enforced with nothing the hub stores.
         """
-        token = None
-        if authorization and authorization.startswith("Bearer "):
-            token = authorization[len("Bearer "):]
-        if not perimeter.admits(token):
+        if not admits(authorization):
             raise HTTPException(status_code=401, detail="invalid or missing bearer token")
 
     async def note_writer(request: Request) -> None:
@@ -613,7 +736,10 @@ def create_app(
 
     # Added first, so it sits innermost: a 413 still carries CORS headers, and
     # a request the hub is shedding is turned away without its body being read.
-    app.add_middleware(_BodyLimit)
+    app.add_middleware(
+        _BodyLimit,
+        admits=lambda header: admits(header.decode("latin-1") if header else None),
+    )
 
     if config.cors_origins:
         # Off unless asked for. A browser refuses a cross-origin read before
@@ -667,6 +793,9 @@ def create_app(
                              "retry_after": shed.retry_after},
                     headers={"Retry-After": str(int(shed.retry_after) or 1)},
                 )
+
+    # Added last, so it sits outermost.
+    app.add_middleware(_ResponseLimit)
 
     app.state.store = store
     app.state.config = config
@@ -885,7 +1014,7 @@ def create_app(
     # async, not sync: the write goes to a worker thread, but waking the
     # waiters touches asyncio futures and must happen on the loop thread.
     @app.post("/messages", dependencies=writes)
-    async def post_message(payload: PostIn) -> dict[str, Any]:
+    async def post_message(payload: PostIn, request: Request) -> dict[str, Any]:
         msg = await run_in_threadpool(
             store.post,
             workspace=payload.workspace,
@@ -898,7 +1027,10 @@ def create_app(
             now=now_fn(),
         )
         notifier.notify(payload.workspace, payload.channel)
-        out: dict[str, Any] = {"message": dump_message(msg)}
+        echo = dump_message(msg)
+        if request.scope.get("switchboard.large_body"):
+            del echo["body"]
+        out: dict[str, Any] = {"message": echo}
         unread = _unread_dms(payload.workspace, payload.agent_id)
         if unread is not None:
             out["unread_dms"] = unread
@@ -1100,7 +1232,7 @@ def create_app(
     # --- blackboard --------------------------------------------------------
 
     @app.put("/board", dependencies=writes)
-    def board_set(payload: BoardIn) -> dict[str, Any]:
+    def board_set(payload: BoardIn, request: Request) -> dict[str, Any]:
         now = now_fn()
         entry = store.board_set(
             workspace=payload.workspace,
@@ -1111,7 +1243,10 @@ def create_app(
             if_revision=payload.if_revision,
             now=now,
         )
-        return {"entry": dump_board(entry, now)}
+        echo = dump_board(entry, now)
+        if request.scope.get("switchboard.large_body"):
+            del echo["value"]
+        return {"entry": echo}
 
     @app.get("/board", dependencies=guard)
     def board_list(workspace: str = "default", prefix: str | None = None) -> dict[str, Any]:

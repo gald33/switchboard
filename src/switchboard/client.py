@@ -7,12 +7,14 @@ one, the MCP bridge uses the async one.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import platform
 import secrets
 import socket
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Sequence
@@ -376,6 +378,34 @@ def _raise_for(response: httpx.Response) -> None:
     if payload.get("error") == "read_only":
         raise ReadOnlyRoom(str(detail), status=response.status_code, payload=payload)
     raise SwitchboardError(str(detail), status=response.status_code, payload=payload)
+
+
+#: A hub handling as much large content as it will says so with a 429, having
+#: stored nothing and moved no cursor, so the same request can simply be sent
+#: again. Other refusals are left to the caller.
+_BUSY_RETRIES = 3
+
+
+def _busy_delay(response: httpx.Response) -> float | None:
+    if response.status_code != 429:
+        return None
+    try:
+        payload = response.json()
+        if payload.get("work_class") not in ("large_body", "large_response"):
+            return None
+        return min(max(float(payload.get("retry_after", 1)), 0.0), 30.0)
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _restored(echo: dict[str, Any], **sent: Any) -> dict[str, Any]:
+    """A write's echo, with what the hub left out of a large one put back.
+
+    The readable channel or key travels sealed beside the content, so both
+    have to come from what was sent.
+    """
+    content = "value" if "value" in sent else "body"
+    return echo if content in echo else {**echo, **sent}
 
 
 def _headers(token: str | None) -> dict[str, str]:
@@ -1574,9 +1604,14 @@ class Client(_Base):
         if cipher is _UNSET:
             cipher = self.cipher
         kwargs = self._seal_request(path, kwargs, cipher, blind_params=blind_params)
-        request = self._http.build_request(method, path, **kwargs)
-        self._sign(request, kwargs)
-        response = self._http.send(request)
+        for attempt in range(_BUSY_RETRIES + 1):
+            request = self._http.build_request(method, path, **kwargs)
+            self._sign(request, kwargs)
+            response = self._http.send(request)
+            delay = _busy_delay(response)
+            if delay is None or attempt == _BUSY_RETRIES:
+                break
+            time.sleep(delay)
         _raise_for(response)
         return self._note_unread(self._open_response(response.json(), cipher, tolerate))
 
@@ -1667,10 +1702,11 @@ class Client(_Base):
              ttl: float | None = None, workspace: str | None = None,
              custom_scope: dict[str, str] | None = None) -> dict[str, Any]:
         ws, cipher, agent_id = self._resolve_scope(custom_scope, workspace)
-        return self._call("POST", "/messages", cipher=cipher, json={
+        echo = self._call("POST", "/messages", cipher=cipher, json={
             "workspace": ws, "channel": channel, "agent_id": agent_id,
             "body": body, "type": type, "thread": thread, "ttl": ttl,
         })["message"]
+        return _restored(echo, channel=channel, body=body)
 
     def send(self, to_agent: str, body: Any, **kwargs: Any) -> dict[str, Any]:
         """Direct message — sugar for posting to the recipient's ``@`` channel."""
@@ -1830,10 +1866,11 @@ class Client(_Base):
     def board_set(self, key: str, value: Any, *, ttl: float | None = None,
                   if_revision: int | None = None,
                   workspace: str | None = None) -> dict[str, Any]:
-        return self._call("PUT", "/board", json={
+        echo = self._call("PUT", "/board", json={
             "workspace": self._ws(workspace), "key": key, "value": value,
             "agent_id": self.agent_id, "ttl": ttl, "if_revision": if_revision,
         })["entry"]
+        return _restored(echo, key=key, value=value)
 
     def board_get(self, key: str, *, default: Any = None,
                   workspace: str | None = None) -> Any:
@@ -1912,9 +1949,14 @@ class AsyncClient(_Base):
         if cipher is _UNSET:
             cipher = self.cipher
         kwargs = self._seal_request(path, kwargs, cipher, blind_params=blind_params)
-        request = self._http.build_request(method, path, **kwargs)
-        self._sign(request, kwargs)
-        response = await self._http.send(request)
+        for attempt in range(_BUSY_RETRIES + 1):
+            request = self._http.build_request(method, path, **kwargs)
+            self._sign(request, kwargs)
+            response = await self._http.send(request)
+            delay = _busy_delay(response)
+            if delay is None or attempt == _BUSY_RETRIES:
+                break
+            await asyncio.sleep(delay)
         _raise_for(response)
         return self._note_unread(self._open_response(response.json(), cipher, tolerate))
 
@@ -2002,7 +2044,7 @@ class AsyncClient(_Base):
             "workspace": ws, "channel": channel, "agent_id": agent_id,
             "body": body, "type": type, "thread": thread, "ttl": ttl,
         })
-        return result["message"]
+        return _restored(result["message"], channel=channel, body=body)
 
     async def send(self, to_agent: str, body: Any, **kwargs: Any) -> dict[str, Any]:
         return await self.post(f"@{to_agent}", body, **kwargs)
@@ -2080,7 +2122,7 @@ class AsyncClient(_Base):
             "workspace": self._ws(workspace), "key": key, "value": value,
             "agent_id": self.agent_id, "ttl": ttl, "if_revision": if_revision,
         })
-        return result["entry"]
+        return _restored(result["entry"], key=key, value=value)
 
     async def board_get(self, key: str, *, default: Any = None,
                         workspace: str | None = None) -> Any:
