@@ -27,7 +27,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import QueryParams
 
 from . import __version__, rooms, writekey
 from .auth import Perimeter
@@ -73,9 +72,9 @@ MAX_BODY_BYTES = 32 * 1024 * 1024
 #: The same for a blackboard write, which is larger because a session handoff
 #: puts a whole compressed transcript on the board as one value.
 MAX_BOARD_BODY_BYTES = 64 * 1024 * 1024
-#: The same for every other route, none of which carries content. A body or a
-#: response over this size is "large": it takes a turn from the limits below,
-#: and a write that large is not echoed back to whoever sent it.
+#: The same for every other route, none of which carries content. A body over
+#: this size is "large": it takes one of the turns below, and a write that large
+#: is not echoed back to whoever sent it.
 MAX_OTHER_BODY_BYTES = 1024 * 1024
 #: The most JSON values and containers one body may hold, counted by the `,`,
 #: `{` and `[` outside its strings. Byte limits alone do not say how much work a
@@ -86,14 +85,11 @@ MAX_BODY_VALUES = 1_000_000
 MAX_LARGE_BODIES = 2
 LARGE_BODY_WAIT_SECONDS = 15.0
 RETRY_AFTER_SECONDS = 5.0
-#: How many large responses to reads are sent at once.
-MAX_LARGE_RESPONSES = 4
-#: The slowest a request body may arrive, or a large response be taken, and how
-#: long either may make no progress at all. A rate rather than a total time, so
-#: a big transfer on an ordinary connection is not cut off for being big.
-MIN_TRANSFER_BYTES_PER_SECOND = 128 * 1024
-TRANSFER_GRACE_SECONDS = 10.0
-_SEND_CHUNK_BYTES = 64 * 1024
+#: The slowest a request body may arrive, and how long it may make no progress
+#: at all. A rate rather than a total time, so a big upload on an ordinary
+#: connection is not cut off for being big.
+MIN_UPLOAD_BYTES_PER_SECOND = 32 * 1024
+UPLOAD_GRACE_SECONDS = 10.0
 
 
 def iso(ts: float | None) -> str | None:
@@ -325,7 +321,7 @@ def _busy(work_class: str) -> JSONResponse:
 
 
 class _Pace:
-    """The time a transfer has left before it counts as too slow.
+    """The time an upload has left before it counts as too slow.
 
     Each byte moved earns time at the minimum rate, never more than the grace
     ahead, so a fast start cannot be spent on stalling later.
@@ -333,12 +329,12 @@ class _Pace:
 
     def __init__(self) -> None:
         self._loop = asyncio.get_running_loop()
-        self._until = self._loop.time() + TRANSFER_GRACE_SECONDS
+        self._until = self._loop.time() + UPLOAD_GRACE_SECONDS
 
     def moved(self, size: int) -> None:
         self._until = min(
-            self._until + size / MIN_TRANSFER_BYTES_PER_SECOND,
-            self._loop.time() + TRANSFER_GRACE_SECONDS,
+            self._until + size / MIN_UPLOAD_BYTES_PER_SECOND,
+            self._loop.time() + UPLOAD_GRACE_SECONDS,
         )
 
     async def allow(self, step: Any) -> Any:
@@ -388,7 +384,8 @@ class _BodyLimit:
                 self._slots.release()
 
         async def answer(message: Any) -> None:
-            # The turn ends when the work does. Sending is bounded separately.
+            # The turn ends when the work does, not when a slow reader has
+            # taken the whole response.
             if message["type"] == "http.response.start":
                 release()
             await send(message)
@@ -465,80 +462,6 @@ class _BodyLimit:
             await self.app(scope, replay, answer)
         finally:
             release()
-
-
-class _ResponseLimit:
-    """Bound what large responses can hold while they are being sent.
-
-    Outermost, so that what it waits on is the server's own send. A response is
-    handed over in pieces at no less than the minimum rate, and one that falls
-    behind is abandoned, which closes the connection.
-    """
-
-    def __init__(self, app: Any) -> None:
-        self.app = app
-        self._sending = 0
-
-    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-        large = done = False
-        pace: _Pace | None = None
-
-        def refusable() -> bool:
-            # Only a read that changes nothing can be asked for again. An inbox
-            # read has moved its cursor unless it was a peek.
-            if scope["method"] != "GET":
-                return False
-            if not scope["path"].endswith("/inbox"):
-                return True
-            return QueryParams(scope["query_string"]).get("peek", "").lower() in (
-                "1", "true", "on", "yes")
-
-        async def bounded(message: Any) -> None:
-            nonlocal large, done, pace
-            if done:
-                return
-            if message["type"] == "http.response.start":
-                headers = dict(message.get("headers", []))
-                if int(headers.get(b"content-length", 0)) > MAX_OTHER_BODY_BYTES:
-                    if self._sending >= MAX_LARGE_RESPONSES and refusable():
-                        done = True
-                        refusal = _busy("large_response")
-                        # Keep what lets a browser read the refusal.
-                        refusal.raw_headers.extend(
-                            (name, value) for name, value in message["headers"]
-                            if name.startswith(b"access-control-") or name == b"vary"
-                        )
-                        await refusal(scope, receive, send)
-                        return
-                    self._sending += 1
-                    large = True
-                await send(message)
-                return
-            if not large or message["type"] != "http.response.body":
-                await send(message)
-                return
-            pace = pace or _Pace()
-            body = message.get("body", b"")
-            more = message.get("more_body", False)
-            for start in range(0, max(len(body), 1), _SEND_CHUNK_BYTES):
-                piece = body[start:start + _SEND_CHUNK_BYTES]
-                last = start + _SEND_CHUNK_BYTES >= len(body)
-                try:
-                    await pace.allow(send({"type": "http.response.body", "body": piece,
-                                           "more_body": more or not last}))
-                except asyncio.TimeoutError:
-                    done = True
-                    return
-                pace.moved(len(piece))
-
-        try:
-            await self.app(scope, receive, bounded)
-        finally:
-            if large:
-                self._sending -= 1
 
 
 # --- app --------------------------------------------------------------------
@@ -793,9 +716,6 @@ def create_app(
                              "retry_after": shed.retry_after},
                     headers={"Retry-After": str(int(shed.retry_after) or 1)},
                 )
-
-    # Added last, so it sits outermost.
-    app.add_middleware(_ResponseLimit)
 
     app.state.store = store
     app.state.config = config

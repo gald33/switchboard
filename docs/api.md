@@ -238,11 +238,10 @@ every prefixed listing will silently come back empty.
 ### `DELETE /board/{key}?workspace=`
 `{"deleted": true|false}`.
 
-## Large requests and responses
+## Large writes
 
 A `POST /messages` or `PUT /board` whose body is over 1 MiB is answered without
-the `body` or `value` it just sent. A response over 1 MiB has to be taken at
-128 KiB/s or more, with no pause over 10 seconds, or the connection is closed.
+the `body` or `value` it just sent.
 
 ## Errors
 
@@ -254,7 +253,7 @@ the `body` or `value` it just sent. A response over 1 MiB has to be taken at
 | 409 | `lease_conflict` | Someone else holds it; `holder` and `expires_in` included |
 | 409 | `not_lease_holder` | Renew/release of a lease you don't hold |
 | 409 | `conflict` | Blackboard revision mismatch |
-| 408 | `timeout` | A request body arrived too slowly: it has to keep up 128 KiB/s, and may make no progress for at most 10 seconds |
+| 408 | `timeout` | A request body arrived too slowly: it has to keep up 32 KiB/s, and may make no progress for at most 10 seconds |
 | 413 | `too_large` | Body over 64 MiB for `PUT /board`, 32 MiB for `POST /messages` or 1 MiB elsewhere, or holding more than 1,000,000 JSON values |
-| 429 | `busy` | As many bodies (`large_body`) or responses to reads (`large_response`) over 1 MiB are already being handled; retry after `retry_after` seconds. The client retries three times |
+| 429 | `busy` | Two bodies over 1 MiB are already being handled (`work_class` is `large_body`); retry after `retry_after` seconds. The client retries three times |
 | 422 | — | Schema violation (e.g. `ttl <= 0`) |

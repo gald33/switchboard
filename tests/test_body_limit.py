@@ -216,7 +216,7 @@ def one_turn(monkeypatch):
     monkeypatch.setattr(server, "MAX_LARGE_BODIES", 1)
     monkeypatch.setattr(server, "MAX_OTHER_BODY_BYTES", 10)
     monkeypatch.setattr(server, "LARGE_BODY_WAIT_SECONDS", 0.05)
-    monkeypatch.setattr(server, "TRANSFER_GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(server, "UPLOAD_GRACE_SECONDS", 0.05)
 
 
 def _limit(app, admits=lambda header: True):
@@ -298,7 +298,7 @@ def test_a_stalled_upload_is_cut_off_and_gives_any_turn_back(one_turn, size):
 
 
 def test_an_upload_below_the_minimum_rate_is_cut_off(one_turn, monkeypatch):
-    monkeypatch.setattr(server, "TRANSFER_GRACE_SECONDS", 0.2)
+    monkeypatch.setattr(server, "UPLOAD_GRACE_SECONDS", 0.2)
 
     async def scenario():
         statuses = []
@@ -350,76 +350,6 @@ def test_a_failing_handler_gives_its_turn_back(one_turn):
         with pytest.raises(RuntimeError):
             await _send(limit, _large())
         assert not limit._slots.locked()
-
-    asyncio.run(scenario())
-
-
-# --- large responses --------------------------------------------------------
-
-_SIZE = 200_000
-
-
-@pytest.fixture
-def one_response(monkeypatch):
-    monkeypatch.setattr(server, "MAX_LARGE_RESPONSES", 1)
-    monkeypatch.setattr(server, "MAX_OTHER_BODY_BYTES", 10)
-    monkeypatch.setattr(server, "TRANSFER_GRACE_SECONDS", 0.05)
-
-
-async def _big(scope, receive, send):
-    await send({"type": "http.response.start", "status": 200,
-                "headers": [(b"content-length", str(_SIZE).encode())]})
-    await send({"type": "http.response.body", "body": b"x" * _SIZE})
-
-
-async def _fetch(limit, *, path="/board", method="GET", query=b"", reads=None, gate=None):
-    """(status, bytes taken); `reads` pieces are taken, then nothing more."""
-    status, taken = [], []
-
-    async def send(message):
-        if message["type"] == "http.response.start":
-            status.append(message["status"])
-            return
-        if reads is not None and len(taken) >= reads:
-            await (gate or asyncio.Event()).wait()
-        taken.append(message.get("body", b""))
-
-    scope = {"type": "http", "method": method, "path": path, "query_string": query,
-             "headers": []}
-    await asyncio.wait_for(limit(scope, None, send), 5)
-    return status[0], len(b"".join(taken))
-
-
-def test_a_large_response_arrives_whole(one_response):
-    assert asyncio.run(_fetch(server._ResponseLimit(_big))) == (200, _SIZE)
-
-
-def test_a_response_nobody_takes_is_abandoned(one_response):
-    async def scenario():
-        limit = server._ResponseLimit(_big)
-        status, taken = await _fetch(limit, reads=1)
-        assert (status, taken < _SIZE) == (200, True)
-        assert limit._sending == 0
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("path, method, query, status", [
-    ("/board", "GET", b"", 429),
-    ("/inbox", "GET", b"peek=true", 429),
-    # These have done something that asking again would not repeat safely.
-    ("/inbox", "GET", b"", 200),
-    ("/messages", "POST", b"", 200),
-])
-def test_only_a_read_that_changes_nothing_is_turned_away(
-    one_response, path, method, query, status
-):
-    async def scenario():
-        limit = server._ResponseLimit(_big)
-        limit._sending = 1
-        got = await _fetch(limit, path=path, method=method, query=query)
-        assert got[0] == status
-        assert limit._sending == 1
 
     asyncio.run(scenario())
 

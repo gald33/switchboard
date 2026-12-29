@@ -380,9 +380,9 @@ def _raise_for(response: httpx.Response) -> None:
     raise SwitchboardError(str(detail), status=response.status_code, payload=payload)
 
 
-#: A hub handling as much large content as it will says so with a 429, having
-#: stored nothing and moved no cursor, so the same request can simply be sent
-#: again. Other refusals are left to the caller.
+#: A hub handling as many large writes as it will says so with a 429, having
+#: stored nothing, so the same request can simply be sent again. Other refusals
+#: are left to the caller.
 _BUSY_RETRIES = 3
 
 
@@ -391,7 +391,7 @@ def _busy_delay(response: httpx.Response) -> float | None:
         return None
     try:
         payload = response.json()
-        if payload.get("work_class") not in ("large_body", "large_response"):
+        if payload.get("work_class") != "large_body":
             return None
         return min(max(float(payload.get("retry_after", 1)), 0.0), 30.0)
     except (ValueError, TypeError, AttributeError):
