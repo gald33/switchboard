@@ -248,4 +248,5 @@ every prefixed listing will silently come back empty.
 | 409 | `lease_conflict` | Someone else holds it; `holder` and `expires_in` included |
 | 409 | `not_lease_holder` | Renew/release of a lease you don't hold |
 | 409 | `conflict` | Blackboard revision mismatch |
+| 413 | `too_large` | Request body over the limit: 64 MiB for `PUT /board`, 32 MiB otherwise |
 | 422 | — | Schema violation (e.g. `ttl <= 0`) |
