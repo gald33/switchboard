@@ -14,6 +14,10 @@ services:
     image: agent-switchboard:latest
     container_name: switchboard
     restart: unless-stopped
+    # The most memory the hub's container may use. Set SWITCHBOARD_HUB_MEMORY
+    # in `.env` to change it; much lower can stop the hub in the middle of a
+    # large handoff.
+    mem_limit: ${SWITCHBOARD_HUB_MEMORY:-3g}
     ports:
       - "127.0.0.1:8787:8787"
     environment:

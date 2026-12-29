@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -65,7 +64,7 @@ from .store import (
 #: more than once already.
 API_VERSION = __version__
 
-#: The largest request body the hub accepts, counted in bytes as received, so
+#: The largest `POST /messages` body the hub accepts, counted in bytes as received, so
 #: after sealing and JSON escaping. Non-ASCII text can grow more than fivefold
 #: on the way to the wire, and this leaves room for that on the largest tool
 #: call the bridge accepts.
@@ -73,6 +72,18 @@ MAX_BODY_BYTES = 32 * 1024 * 1024
 #: The same for a blackboard write, which is larger because a session handoff
 #: puts a whole compressed transcript on the board as one value.
 MAX_BOARD_BODY_BYTES = 64 * 1024 * 1024
+#: The same for every other route, none of which carries content. Also the size
+#: above which a message or board write takes one of the slots below.
+MAX_OTHER_BODY_BYTES = 1024 * 1024
+#: The most JSON values and containers one body may hold, counted by the `,`,
+#: `{` and `[` outside its strings. Byte limits alone do not say how much work a
+#: body is to parse; text, however long, counts as one value.
+MAX_BODY_VALUES = 1_000_000
+#: How many bodies over `MAX_OTHER_BODY_BYTES` are handled at once, how long
+#: another waits for a turn, and how long one with a turn has to finish arriving.
+MAX_LARGE_BODIES = 2
+LARGE_BODY_WAIT_SECONDS = 10.0
+LARGE_BODY_UPLOAD_SECONDS = 120.0
 
 
 def iso(ts: float | None) -> str | None:
@@ -256,60 +267,158 @@ def _expected_back(back_in: float | None, now: float) -> float | None:
 # --- request size -----------------------------------------------------------
 
 
-class _BodyLimit:
-    """Answer 413 to an over-large request body before any handler sees it.
+def _holds_more_values_than(body: bytes, limit: int) -> bool:
+    """Whether a JSON body has more than `limit` of `,`, `{` and `[` outside
+    its strings, found without parsing it."""
 
-    The bytes are counted as they arrive, because a chunked request declares no
-    length and a declared one is only a claim. A declared length already over
-    the limit is refused without reading anything.
+    def marks(data: bytes, start: int, end: int) -> int:
+        return sum(data.count(mark, start, end) for mark in (b",", b"{", b"["))
+
+    if marks(body, 0, len(body)) <= limit:
+        return False
+    # The parser also reads UTF-16 and UTF-32, where quotes cannot be matched
+    # byte by byte. Both put NUL bytes in a body and UTF-8 JSON never does.
+    if b"\0" in body:
+        return True
+    # With escaped backslashes and quotes gone, every quote opens or closes.
+    bare = body.replace(b"\\\\", b"").replace(b'\\"', b"")
+    # More strings than the marks between them could separate. Checked first,
+    # so the loop below is bounded.
+    if bare.count(b'"') > 4 * limit + 2:
+        return True
+    total = position = 0
+    while True:
+        opening = bare.find(b'"', position)
+        total += marks(bare, position, len(bare) if opening < 0 else opening)
+        if total > limit:
+            return True
+        closing = bare.find(b'"', opening + 1) if opening >= 0 else -1
+        if closing < 0:
+            return False
+        position = closing + 1
+
+
+def _too_large(detail: str, limit: int) -> JSONResponse:
+    return JSONResponse(
+        status_code=413,
+        content={"error": "too_large", "detail": detail, "limit": limit},
+    )
+
+
+class _BodyLimit:
+    """Bound what a request body can cost before any handler sees it.
+
+    Three bounds: its bytes, the values it holds, and how many large ones are
+    handled at once. Bytes are counted as they arrive, because a chunked request
+    declares no length and a declared one is only a claim. A declared length
+    already over the limit is refused without reading anything.
     """
 
     def __init__(self, app: Any) -> None:
         self.app = app
+        self._slots = asyncio.Semaphore(MAX_LARGE_BODIES)
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        # `PUT /board` is the only PUT the hub serves. Told apart by method,
-        # which a path prefix added by a proxy does not change.
-        limit = MAX_BOARD_BODY_BYTES if scope["method"] == "PUT" else MAX_BODY_BYTES
-        refusal = JSONResponse(
-            status_code=413,
-            content={
-                "error": "too_large",
-                "detail": f"request body is over the {limit}-byte limit",
-                "limit": limit,
-            },
-        )
+        # Matched on the end of the path, which a proxy's prefix leaves alone.
+        method, path = scope["method"], scope["path"]
+        if method == "PUT" and path.endswith("/board"):
+            limit = MAX_BOARD_BODY_BYTES
+        elif method == "POST" and path.endswith("/messages"):
+            limit = MAX_BODY_BYTES
+        else:
+            limit = MAX_OTHER_BODY_BYTES
+        over = f"request body is over the {limit}-byte limit"
         declared = dict(scope["headers"]).get(b"content-length", b"")
         if declared.isdigit() and int(declared) > limit:
-            await refusal(scope, receive, send)
+            await _too_large(over, limit)(scope, receive, send)
             return
+
+        holding = False
+
+        def release() -> None:
+            nonlocal holding
+            if holding:
+                holding = False
+                self._slots.release()
+
+        async def answer(message: Any) -> None:
+            # The turn ends when the work does, not when a slow reader has
+            # taken the whole response.
+            if message["type"] == "http.response.start":
+                release()
+            await send(message)
+
+        loop = asyncio.get_running_loop()
+        deadline = 0.0
         # One buffer, not a list of messages: each message kept would cost far
         # more than its bytes when the chunks are small.
         body = bytearray()
         more = True
         interrupted: list[Any] = []
-        while more:
-            message = await receive()
-            if message["type"] != "http.request":
-                interrupted.append(message)
-                break
-            body += message.get("body", b"")
-            if len(body) > limit:
-                await refusal(scope, receive, send)
+        try:
+            while more:
+                if holding:
+                    try:
+                        message = await asyncio.wait_for(receive(), deadline - loop.time())
+                    except asyncio.TimeoutError:
+                        release()
+                        await JSONResponse(
+                            status_code=408,
+                            content={"error": "timeout",
+                                     "detail": "request body took too long to arrive"},
+                        )(scope, receive, send)
+                        return
+                else:
+                    message = await receive()
+                if message["type"] != "http.request":
+                    interrupted.append(message)
+                    break
+                body += message.get("body", b"")
+                if len(body) > limit:
+                    release()
+                    await _too_large(over, limit)(scope, receive, send)
+                    return
+                more = message.get("more_body", False)
+                # Taken once the bytes are here, never on a declared length, so
+                # a turn costs its holder an upload.
+                if not holding and len(body) > MAX_OTHER_BODY_BYTES:
+                    try:
+                        await asyncio.wait_for(
+                            self._slots.acquire(), LARGE_BODY_WAIT_SECONDS
+                        )
+                    except asyncio.TimeoutError:
+                        await JSONResponse(
+                            status_code=429,
+                            content={"error": "busy", "work_class": "large_body",
+                                     "retry_after": LARGE_BODY_WAIT_SECONDS},
+                            headers={"Retry-After": str(int(LARGE_BODY_WAIT_SECONDS) or 1)},
+                        )(scope, receive, send)
+                        return
+                    holding = True
+                    deadline = loop.time() + LARGE_BODY_UPLOAD_SECONDS
+            whole = bytes(body)
+            del body
+            if _holds_more_values_than(whole, MAX_BODY_VALUES):
+                release()
+                await _too_large(
+                    f"request body holds more than {MAX_BODY_VALUES} JSON values",
+                    MAX_BODY_VALUES,
+                )(scope, receive, send)
                 return
-            more = message.get("more_body", False)
-        pending = deque(
-            [{"type": "http.request", "body": bytes(body), "more_body": more}, *interrupted]
-        )
-        del body
+            pending = deque(
+                [{"type": "http.request", "body": whole, "more_body": more}, *interrupted]
+            )
+            del whole
 
-        async def replay() -> Any:
-            return pending.popleft() if pending else await receive()
+            async def replay() -> Any:
+                return pending.popleft() if pending else await receive()
 
-        await self.app(scope, replay, send)
+            await self.app(scope, replay, answer)
+        finally:
+            release()
 
 
 # --- app --------------------------------------------------------------------
@@ -363,16 +472,15 @@ def create_app(
     async def _requested_workspace(request: Request) -> str | None:
         """The workspace this request is about, from wherever it carries it.
 
-        Reading the body here is safe: Starlette caches it on the Request, so
-        FastAPI's own parsing of the same request still sees it.
+        `request.json()` caches what it parses on the Request, so the body
+        FastAPI already parsed is not parsed, and held, a second time.
         """
         if "workspace" in request.query_params:
             return request.query_params["workspace"]
         if request.method in ("POST", "PUT", "PATCH"):
-            body = await request.body()
-            if body:
+            if await request.body():
                 try:
-                    payload = json.loads(body)
+                    payload = await request.json()
                 except ValueError:
                     return None
                 if isinstance(payload, dict) and isinstance(payload.get("workspace"), str):

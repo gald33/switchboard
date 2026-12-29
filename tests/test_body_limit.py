@@ -94,6 +94,9 @@ def test_a_declared_length_over_the_limit_is_refused_unread(h):
     assert sent[0]["status"] == 413
 
 
+_SCOPE = {"type": "http", "method": "POST", "path": "/messages", "headers": []}
+
+
 def _through_the_limit(incoming: list[dict]) -> list[dict]:
     """What the app behind the limit receives when `incoming` arrives."""
     queue = list(incoming)
@@ -108,8 +111,7 @@ def _through_the_limit(incoming: list[dict]) -> list[dict]:
             if not seen[-1].get("more_body", False):
                 return
 
-    scope = {"type": "http", "method": "POST", "headers": []}
-    asyncio.run(server._BodyLimit(app)(scope, receive, None))
+    asyncio.run(server._BodyLimit(app)(_SCOPE, receive, None))
     return seen
 
 
@@ -141,3 +143,178 @@ def test_the_message_limit_holds_the_largest_call_the_bridge_accepts():
     # A two-byte character escapes to six on the wire, and a whisper is
     # base64-encoded twice: 3 * 4/3 * 4/3.
     assert server.MAX_BODY_BYTES > HTTP_MAX_BODY * 16 // 3
+
+
+def test_a_route_that_carries_no_content_has_a_smaller_limit(h, monkeypatch):
+    monkeypatch.setattr(server, "MAX_OTHER_BODY_BYTES", 500)
+    client = h.client("a")
+    with pytest.raises(SwitchboardError) as refused:
+        client.register(name="a", meta={"note": "x" * 500})
+    assert refused.value.status == 413
+    assert client.agents() == []
+
+
+@pytest.fixture
+def few_values(monkeypatch):
+    monkeypatch.setattr(server, "MAX_BODY_VALUES", 20)
+    with hub() as handle:
+        yield handle
+
+
+@pytest.mark.parametrize("value", [
+    list(range(30)), [{}] * 30, [[[]]] * 10, {str(i): 0 for i in range(30)},
+    [""] * 30,
+])
+def test_a_body_holding_too_many_values_is_refused_and_not_stored(few_values, value):
+    client = few_values.client("a")
+    with pytest.raises(SwitchboardError) as refused:
+        client.board_set("k", value)
+    assert refused.value.status == 413
+    assert refused.value.payload["limit"] == 20
+    assert client.board_get("k") is None
+
+
+@pytest.mark.parametrize("text", [
+    "a,b,{[" * 50, 'say "hi, there" ' * 50, "\\" * 50 + ",,,", '\\",{[' * 50,
+])
+def test_marks_inside_a_string_are_text(few_values, text):
+    client = few_values.client("a")
+    client.board_set("k", {"text": text, "again": text})
+    assert client.board_get("k") == {"text": text, "again": text}
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+def test_another_encoding_does_not_hide_values(encoding):
+    body = json.dumps(["\u2200"] + [[]] * 30).encode(encoding)
+    assert server._holds_more_values_than(body, 20)
+
+
+def test_a_long_plaintext_message_full_of_commas_is_accepted():
+    with hub() as handle:
+        text = "1," * 1_500_000
+        client = handle.client("a")
+        client.post("c", text)
+        assert client.history("c")[0]["body"] == text
+
+
+def test_a_large_handoff_sized_value_is_accepted():
+    with hub() as handle:
+        client = handle.client("a")
+        capsule = {"files": [{"name": str(i), "data": "QUJD" * 50_000} for i in range(175)]}
+        client.board_set("sessions/s", capsule)
+        assert client.board_get("sessions/s") == capsule
+
+
+# --- turns for large bodies -------------------------------------------------
+
+
+@pytest.fixture
+def one_turn(monkeypatch):
+    monkeypatch.setattr(server, "MAX_LARGE_BODIES", 1)
+    monkeypatch.setattr(server, "MAX_OTHER_BODY_BYTES", 10)
+    monkeypatch.setattr(server, "LARGE_BODY_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(server, "LARGE_BODY_UPLOAD_SECONDS", 0.05)
+
+
+async def _send(limit, *incoming, stall=False) -> int | None:
+    """The status one request gets; `stall` leaves its body unfinished."""
+    queue = list(incoming)
+    statuses: list[int] = []
+
+    async def receive():
+        if not queue and stall:
+            await asyncio.Event().wait()
+        return queue.pop(0)
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            statuses.append(message["status"])
+
+    await limit(_SCOPE, receive, send)
+    return statuses[0] if statuses else None
+
+
+async def _ok(scope, receive, send):
+    await receive()
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+
+
+def _large(more: bool = False) -> dict:
+    return _chunk(b"x" * 11, more)
+
+
+def test_another_large_body_waits_then_is_told_to_come_back(one_turn):
+    async def scenario():
+        working, done = asyncio.Event(), asyncio.Event()
+
+        async def app(scope, receive, send):
+            working.set()
+            await done.wait()
+            await _ok(scope, receive, send)
+
+        limit = server._BodyLimit(app)
+        first = asyncio.create_task(_send(limit, _large()))
+        await working.wait()
+        assert await _send(limit, _large()) == 429
+        done.set()
+        assert await first == 200
+
+    asyncio.run(scenario())
+
+
+def test_a_small_body_needs_no_turn(one_turn):
+    async def scenario():
+        limit = server._BodyLimit(_ok)
+        await limit._slots.acquire()
+        assert await _send(limit, _chunk(b"x", False)) == 200
+
+    asyncio.run(scenario())
+
+
+def test_a_stalled_upload_gives_its_turn_back(one_turn):
+    async def scenario():
+        limit = server._BodyLimit(_ok)
+        assert await _send(limit, _large(more=True), stall=True) == 408
+        assert await _send(limit, _large()) == 200
+
+    asyncio.run(scenario())
+
+
+def test_an_abandoned_upload_gives_its_turn_back(one_turn):
+    async def scenario():
+        async def app(scope, receive, send):
+            while (await receive())["type"] != "http.disconnect":
+                pass
+
+        limit = server._BodyLimit(app)
+        await _send(limit, _large(more=True), {"type": "http.disconnect"})
+        assert not limit._slots.locked()
+
+    asyncio.run(scenario())
+
+
+def test_a_turn_ends_when_the_response_starts(one_turn):
+    async def scenario():
+        limit_holder = []
+
+        async def app(scope, receive, send):
+            await _ok(scope, receive, send)
+            assert not limit_holder[0]._slots.locked()
+
+        limit_holder.append(server._BodyLimit(app))
+        assert await _send(limit_holder[0], _large()) == 200
+
+    asyncio.run(scenario())
+
+
+def test_a_failing_handler_gives_its_turn_back(one_turn):
+    async def scenario():
+        async def app(scope, receive, send):
+            raise RuntimeError("boom")
+
+        limit = server._BodyLimit(app)
+        with pytest.raises(RuntimeError):
+            await _send(limit, _large())
+        assert not limit._slots.locked()
+
+    asyncio.run(scenario())

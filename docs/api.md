@@ -248,5 +248,7 @@ every prefixed listing will silently come back empty.
 | 409 | `lease_conflict` | Someone else holds it; `holder` and `expires_in` included |
 | 409 | `not_lease_holder` | Renew/release of a lease you don't hold |
 | 409 | `conflict` | Blackboard revision mismatch |
-| 413 | `too_large` | Request body over the limit: 64 MiB for `PUT /board`, 32 MiB otherwise |
+| 408 | `timeout` | A body over 1 MiB did not finish arriving within 120 seconds of its turn starting |
+| 413 | `too_large` | Body over 64 MiB for `PUT /board`, 32 MiB for `POST /messages` or 1 MiB elsewhere, or holding more than 1,000,000 JSON values |
+| 429 | `busy` | Two bodies over 1 MiB are already being handled; retry after `retry_after` seconds |
 | 422 | — | Schema violation (e.g. `ttl <= 0`) |
