@@ -286,22 +286,28 @@ class _BodyLimit:
         if declared.isdigit() and int(declared) > limit:
             await refusal(scope, receive, send)
             return
-        buffered: deque[Any] = deque()
-        size = 0
-        while True:
+        # One buffer, not a list of messages: each message kept would cost far
+        # more than its bytes when the chunks are small.
+        body = bytearray()
+        more = True
+        interrupted: list[Any] = []
+        while more:
             message = await receive()
-            buffered.append(message)
             if message["type"] != "http.request":
+                interrupted.append(message)
                 break
-            size += len(message.get("body", b""))
-            if size > limit:
+            body += message.get("body", b"")
+            if len(body) > limit:
                 await refusal(scope, receive, send)
                 return
-            if not message.get("more_body", False):
-                break
+            more = message.get("more_body", False)
+        pending = deque(
+            [{"type": "http.request", "body": bytes(body), "more_body": more}, *interrupted]
+        )
+        del body
 
         async def replay() -> Any:
-            return buffered.popleft() if buffered else await receive()
+            return pending.popleft() if pending else await receive()
 
         await self.app(scope, replay, send)
 

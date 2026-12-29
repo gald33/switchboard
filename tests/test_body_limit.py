@@ -94,6 +94,39 @@ def test_a_declared_length_over_the_limit_is_refused_unread(h):
     assert sent[0]["status"] == 413
 
 
+def _through_the_limit(incoming: list[dict]) -> list[dict]:
+    """What the app behind the limit receives when `incoming` arrives."""
+    queue = list(incoming)
+    seen: list[dict] = []
+
+    async def receive():
+        return queue.pop(0)
+
+    async def app(scope, receive, send):
+        while True:
+            seen.append(await receive())
+            if not seen[-1].get("more_body", False):
+                return
+
+    scope = {"type": "http", "method": "POST", "headers": []}
+    asyncio.run(server._BodyLimit(app)(scope, receive, None))
+    return seen
+
+
+def _chunk(body: bytes, more: bool) -> dict:
+    return {"type": "http.request", "body": body, "more_body": more}
+
+
+def test_many_small_chunks_reach_the_app_as_one_message():
+    chunks = [_chunk(b"x", True) for _ in range(1_000)] + [_chunk(b"", False)]
+    assert _through_the_limit(chunks) == [_chunk(b"x" * 1_000, False)]
+
+
+def test_a_disconnect_partway_still_reaches_the_app():
+    gone = {"type": "http.disconnect"}
+    assert _through_the_limit([_chunk(b"x", True), gone]) == [_chunk(b"x", True), gone]
+
+
 def test_the_board_has_its_own_larger_limit(h):
     client = h.client("a")
     client.board_set("big", "x" * LIMIT)
