@@ -20,7 +20,7 @@ from switchboard.config import (
     MAX_ROOMS_PER_CALL,
     MAX_ROOMS_RESPONSE_BYTES,
 )
-from switchboard.crypto import generate_key
+from switchboard.crypto import WorkspaceCipher, generate_key
 from switchboard.server import create_app
 from switchboard.store import Store
 from switchboard.testing import hub as make_hub
@@ -358,6 +358,14 @@ def test_a_write_to_any_room_wakes_the_call(live):
     assert bodies(got[13]) == ["up"] and sum(len(r["messages"]) for r in got) == 1
 
 
+def test_a_connection_is_reusable_after_a_wait(live):
+    _, url = live
+    with httpx.Client(base_url=url, timeout=30) as http:
+        for _ in range(2):
+            (got,) = ask(http, [room(WS)], wait=0.2)
+            assert bodies(got) == []
+
+
 def test_a_dropped_call_frees_its_waiter_at_once(live):
     app, url = live
 
@@ -387,3 +395,28 @@ def test_the_budget_is_counted_as_the_answer_is_encoded(tmp_path):
     )
     (got,) = json.loads(answer.body)["rooms"]
     assert len(got["messages"]) == 1 and got["more"]
+
+
+def test_a_room_the_key_cannot_open_fails_alone_in_the_client():
+    with make_hub(workspace=WS, key=generate_key()) as h:
+        alice = h.client("alice")
+        h.client("bob").post("general", "sealed")
+        # Plaintext under the very name this key blinds `general` to over there.
+        name = WorkspaceCipher.from_key(h.key, OTHER).blind_channel("general")
+        post(h.http, OTHER, name, "not ciphertext")
+        fine, broken = alice.inbox_rooms([
+            {"workspace": WS, "channels": ["general"]},
+            {"workspace": OTHER, "channels": ["general"]},
+        ])
+    assert bodies(fine) == ["sealed"] and broken["error"] == "undecryptable"
+
+
+def test_the_async_client(hub):
+    post(hub.http, WS, "general", "hello")
+
+    async def read():
+        async with hub.async_client("alice") as client:
+            return await client.inbox_rooms([{"workspace": WS, "channels": ["general"]}])
+
+    (got,) = asyncio.run(read())
+    assert bodies(got) == ["hello"]
