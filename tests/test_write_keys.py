@@ -368,3 +368,39 @@ def test_keygen_prints_an_env_block(capsys):
     lines = capsys.readouterr().out.strip().splitlines()
     names = [line.split("=", 1)[0] for line in lines]
     assert names == ["SWITCHBOARD_WORKSPACE", "SWITCHBOARD_KEY", "SWITCHBOARD_WRITE_KEY"]
+
+
+@pytest.mark.parametrize(("method", "path", "fields"), [
+    ("POST", "/agents/register", {"agent_id": "alice", "name": "other"}),
+    ("POST", "/agents/heartbeat", {"agent_id": "alice", "task": "other"}),
+    ("POST", "/leases/acquire", {"agent_id": "other", "resource": "free"}),
+    ("POST", "/leases/renew", {"agent_id": "alice", "resource": "held"}),
+    ("POST", "/leases/release", {"agent_id": "other", "resource": "held", "force": True}),
+    ("POST", "/messages", {"agent_id": "other", "channel": "general", "body": "x"}),
+    ("POST", "/messages/hold", {"agent_id": "alice", "ttl": 60}),
+    ("PUT", "/board", {"agent_id": "other", "key": "note", "value": 2}),
+])
+def test_the_room_written_is_the_room_checked(room, method, path, fields):
+    """A write lands in the body's room, so that is the room whose write key
+    is asked for, whatever else the request names."""
+    body = {"workspace": room.workspace, **fields}
+    for query in ({}, {"workspace": "w_open"}, {"workspace": ""}):
+        refused = room.raw().request(method, path, params=query, json=body)
+        assert refused.status_code == 403, (query, refused.text)
+        assert refused.json()["error"] == "read_only"
+
+
+@pytest.mark.parametrize("path", ["/agents/alice", "/board/note"])
+def test_a_delete_is_checked_against_the_room_in_its_query(room, path):
+    refused = room.raw().request("DELETE", path, params={"workspace": room.workspace},
+                                 json={"workspace": "w_open"})
+    assert refused.status_code == 403, refused.text
+
+
+def test_a_writer_is_judged_by_the_body_too(room):
+    alice = room.client("alice")
+    body = {"workspace": room.workspace, "agent_id": alice.agent_id,
+            "channel": "general", "body": "mine"}
+    request = alice._http.build_request("POST", "/messages?workspace=w_open", json=body)
+    alice._sign(request, {"json": body})
+    assert alice._http.send(request).status_code == 200
