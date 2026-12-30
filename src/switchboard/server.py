@@ -24,11 +24,11 @@ from typing import Any, Callable, Sequence
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import __version__, rooms, writekey
+from . import __version__, manyrooms, rooms, writekey
 from .auth import Perimeter
 from .config import (
     DEFAULT_AGENT_TTL,
@@ -40,6 +40,7 @@ from .config import (
     MAX_BOARD_TTL,
     MAX_LEASE_TTL,
     MAX_MESSAGE_TTL,
+    MAX_ROOMS_PER_CALL,
     MAX_WAIT_SECONDS,
     POLL_INTERVAL_SECONDS,
     ServerConfig,
@@ -256,6 +257,9 @@ def _work_class(request: Request) -> str:
     path = request.url.path
     if path.startswith("/agents/register"):
         return CLASS_ADMIT
+    # A read that is a POST only so its rooms stay out of the URL.
+    if path.endswith("/inbox/rooms"):
+        return CLASS_READ
     if request.method in ("POST", "PUT", "DELETE", "PATCH"):
         return CLASS_WRITE
     return CLASS_READ
@@ -902,6 +906,90 @@ def create_app(
         if unread is not None:
             out["unread_dms"] = unread
         return out
+
+    # Admission only, not `guard`: this route changes no cursor and nothing a
+    # write proof protects, so there is no writer to tell from a reader.
+    @app.post("/inbox/rooms", dependencies=[Depends(require_admission)])
+    async def inbox_rooms(payload: manyrooms.RoomsIn, request: Request) -> Response:
+        """Long-poll several rooms in one call, peeking. See `manyrooms.py`."""
+        if len(payload.rooms) > MAX_ROOMS_PER_CALL:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "too_many_rooms", "limit": MAX_ROOMS_PER_CALL,
+                        "detail": f"at most {MAX_ROOMS_PER_CALL} rooms in one call"},
+            )
+
+        def prepare() -> list[manyrooms.Room]:
+            asked = [manyrooms.parse_room(raw) for raw in payload.rooms]
+            for room in asked:
+                if room.error:
+                    continue
+                room.channels = _resolve_channels(
+                    room.workspace, room.agent_id, room.channels
+                )
+                if not room.channels:
+                    room.refuse("provide agent_id and/or at least one channel")
+            return asked
+
+        asked = await run_in_threadpool(prepare)
+        good = [room for room in asked if not room.error]
+
+        def collect() -> manyrooms.Answer:
+            return manyrooms.collect(
+                store, asked, limit=payload.limit, now=now_fn(), dump=dump_message
+            )
+
+        if payload.wait <= 0 or not good:
+            answer = await run_in_threadpool(collect)
+        else:
+            def stay_present() -> None:
+                # As `/inbox` does for a waiting agent: once, leases left alone.
+                for workspace, agent_id in {
+                    (r.workspace, r.agent_id) for r in good if r.agent_id
+                }:
+                    store.heartbeat(
+                        workspace=workspace, agent_id=agent_id,
+                        ttl=DEFAULT_AGENT_TTL, renew_leases=False, now=now_fn(),
+                    )
+
+            await run_in_threadpool(stay_present)
+
+            async def hung_up() -> None:
+                # The body is already read, so the next thing to arrive is the
+                # caller going away.
+                while (await request.receive())["type"] != "http.disconnect":
+                    pass
+
+            keys = [(r.workspace, c) for r in good for c in r.channels]
+            gone = asyncio.create_task(hung_up())
+            # Registered before the first read, as in `/inbox`.
+            waiter = notifier.register_keys(keys)
+            try:
+                deadline = time.monotonic() + min(payload.wait, MAX_WAIT_SECONDS)
+                while True:
+                    answer = await run_in_threadpool(collect)
+                    remaining = deadline - time.monotonic()
+                    if answer.ready or remaining <= 0 or gone.done():
+                        break
+                    with meter.parked():
+                        await asyncio.wait(
+                            {waiter, gone},
+                            timeout=min(remaining, POLL_INTERVAL_SECONDS),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    if gone.done():
+                        break
+                    if waiter.done():
+                        # Re-armed before the next read, so a write landing
+                        # during it still wakes us.
+                        notifier.unregister_keys(keys, waiter)
+                        waiter = notifier.register_keys(keys)
+            finally:
+                notifier.unregister_keys(keys, waiter)
+                gone.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await gone
+        return Response(content=answer.body, media_type="application/json")
 
     @app.get("/channels", dependencies=guard)
     def channels(workspace: str = "default") -> dict[str, Any]:

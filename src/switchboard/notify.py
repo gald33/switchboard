@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
+from collections.abc import Iterable
 
 
 class Notifier:
@@ -33,16 +34,25 @@ class Notifier:
 
     def register(self, workspace: str, channels: list[str]) -> asyncio.Future[None]:
         """Claim interest in ``channels``. Call this BEFORE reading."""
+        return self.register_keys([(workspace, channel) for channel in channels])
+
+    def register_keys(
+        self, keys: Iterable[tuple[str, str]]
+    ) -> asyncio.Future[None]:
+        """`register` for one waiter watching channels in several rooms."""
         loop = asyncio.get_running_loop()
         future: asyncio.Future[None] = loop.create_future()
-        for channel in channels:
-            self._waiters[(workspace, channel)].add(future)
+        for key in keys:
+            self._waiters[key].add(future)
         return future
 
     def unregister(self, workspace: str, channels: list[str],
                    future: asyncio.Future[None]) -> None:
-        for channel in channels:
-            key = (workspace, channel)
+        self.unregister_keys([(workspace, channel) for channel in channels], future)
+
+    def unregister_keys(self, keys: Iterable[tuple[str, str]],
+                        future: asyncio.Future[None]) -> None:
+        for key in keys:
             bucket = self._waiters.get(key)
             if bucket is None:
                 continue

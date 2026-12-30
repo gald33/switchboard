@@ -84,6 +84,13 @@ DEFAULT_CURSOR_TTL = 7 * 86400  # 7 days
 # proxies use as an idle-read timeout.
 MAX_WAIT_SECONDS = 25.0
 
+# Bounds on `POST /inbox/rooms`, the one call that reads many rooms: how many
+# rooms it takes, how many channels each may name, and how many bytes of
+# messages one answer carries, shared between the rooms.
+MAX_ROOMS_PER_CALL = 50
+MAX_CHANNELS_PER_ROOM = 100
+MAX_ROOMS_RESPONSE_BYTES = 8 * 1024 * 1024
+
 # A waiting reader is woken directly by any write to a channel it cares about
 # (see notify.py), so it does not poll in order to find messages. It still
 # re-checks on this slow floor, because the notifier is in-process and cannot
