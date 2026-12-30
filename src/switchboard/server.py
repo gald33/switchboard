@@ -513,21 +513,20 @@ def create_app(
     perimeter = perimeter or Perimeter(config.token)
 
     async def _requested_workspace(request: Request) -> str | None:
-        """The workspace this request is about, from wherever it carries it.
+        """The workspace this request is about, from where its handler reads it:
+        the body for POST, PUT and PATCH, the query for everything else.
 
         `request.json()` caches what it parses on the Request, so the body
         FastAPI already parsed is not parsed, and held, a second time.
         """
-        if "workspace" in request.query_params:
-            return request.query_params["workspace"]
-        if request.method in ("POST", "PUT", "PATCH"):
-            if await request.body():
-                try:
-                    payload = await request.json()
-                except ValueError:
-                    return None
-                if isinstance(payload, dict) and isinstance(payload.get("workspace"), str):
-                    return payload["workspace"]
+        if request.method not in ("POST", "PUT", "PATCH"):
+            return request.query_params.get("workspace")
+        try:
+            payload = await request.json()
+        except ValueError:
+            return None
+        if isinstance(payload, dict) and isinstance(payload.get("workspace"), str):
+            return payload["workspace"]
         return None
 
     def admits(authorization: str | None) -> bool:
