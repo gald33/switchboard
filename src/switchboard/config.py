@@ -85,11 +85,15 @@ DEFAULT_CURSOR_TTL = 7 * 86400  # 7 days
 MAX_WAIT_SECONDS = 25.0
 
 # Bounds on `POST /inbox/rooms`, the one call that reads many rooms: how many
-# rooms it takes, how many channels each may name, and how many bytes of
-# messages one answer carries, shared between the rooms.
+# rooms it takes, how many channels each may name and all of them together, and
+# how many bytes of messages one answer carries, shared between the rooms.
 MAX_ROOMS_PER_CALL = 50
 MAX_CHANNELS_PER_ROOM = 100
+MAX_CHANNELS_PER_CALL = 400
 MAX_ROOMS_RESPONSE_BYTES = 8 * 1024 * 1024
+#: How many of those calls may be reading at once, so that however many are
+#: open they leave the worker threads to the hub's other requests.
+MAX_CONCURRENT_ROOM_READS = 2
 
 # A waiting reader is woken directly by any write to a channel it cares about
 # (see notify.py), so it does not poll in order to find messages. It still

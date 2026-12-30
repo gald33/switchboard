@@ -12,16 +12,20 @@ import time
 import httpx
 import pytest
 import uvicorn
+from fastapi import Request
 
 from switchboard import manyrooms
 from switchboard.client import ManyRoomsUnsupported
 from switchboard.config import (
+    MAX_CHANNELS_PER_CALL,
     MAX_CHANNELS_PER_ROOM,
+    MAX_CONCURRENT_ROOM_READS,
     MAX_ROOMS_PER_CALL,
     MAX_ROOMS_RESPONSE_BYTES,
 )
-from switchboard.crypto import WorkspaceCipher, generate_key
-from switchboard.server import create_app
+from switchboard.crypto import generate_key
+from switchboard.load import CLASS_READ, CLASS_WRITE
+from switchboard.server import _work_class, create_app
 from switchboard.store import Store
 from switchboard.testing import hub as make_hub
 from switchboard.writekey import RoomWriteKey, generate_write_key
@@ -213,9 +217,9 @@ def test_only_bad_rooms_do_not_wait(hub):
 
 def test_the_number_of_rooms_is_capped(hub):
     http = hub.http
-    assert len(ask(http, [room(WS)] * MAX_ROOMS_PER_CALL)) == MAX_ROOMS_PER_CALL
-    r = http.post("/inbox/rooms",
-                  json={"rooms": [room(WS)] * (MAX_ROOMS_PER_CALL + 1)})
+    rooms = [room(f"r-{n}") for n in range(MAX_ROOMS_PER_CALL + 1)]
+    assert len(ask(http, rooms[:-1])) == MAX_ROOMS_PER_CALL
+    r = http.post("/inbox/rooms", json={"rooms": rooms})
     assert r.status_code == 400 and r.json()["error"] == "too_many_rooms"
 
 
@@ -244,7 +248,8 @@ def test_it_reveals_what_inbox_reveals_and_no_more():
             {"workspace": protected, "agent_id": "writer", "since": 0},
             {"workspace": "no-such-room", "channels": ["general"]},
         ]
-        results = ask(http, cases)
+        # One call each: a call names a room once.
+        results = [ask(http, [case])[0] for case in cases]
         for case, got in zip(cases, results, strict=True):
             params = {"workspace": case["workspace"], "peek": True}
             params.update({k: case[k] for k in ("agent_id", "since")
@@ -289,9 +294,9 @@ def test_the_client_opens_each_room_with_its_own_key(hub):
         bob.post("general", "near")
         far.post("general", "far")
         rooms = [{"workspace": WS, "channels": ["general"]},
-                 {"workspace": OTHER, "key": other_key, "channels": ["general"]},
-                 {"workspace": OTHER, "channels": ["general"]}]
-        near, away, wrong = alice.inbox_rooms(rooms)
+                 {"workspace": OTHER, "key": other_key, "channels": ["general"]}]
+        near, away = alice.inbox_rooms(rooms)
+        (wrong,) = alice.inbox_rooms([{"workspace": OTHER, "channels": ["general"]}])
     assert bodies(near) == ["near"] and near["messages"][0]["channel"] == "general"
     assert bodies(away) == ["far"] and away["workspace"] == OTHER
     # The wrong key blinds the channel to a name nobody posted to.
@@ -358,6 +363,32 @@ def test_a_write_to_any_room_wakes_the_call(live):
     assert bodies(got[13]) == ["up"] and sum(len(r["messages"]) for r in got) == 1
 
 
+def test_a_wake_reads_only_the_room_written_to(live, monkeypatch):
+    app, url = live
+    probed: list = []
+    real = manyrooms.waiting
+
+    def watched(store, rooms, **kwargs):
+        probed.append([r.workspace for r in rooms])
+        return real(store, rooms, **kwargs)
+
+    monkeypatch.setattr(manyrooms, "waiting", watched)
+
+    def wait():
+        with httpx.Client(base_url=url, timeout=30) as http:
+            ask(http, [room(f"w-{n}", agent_id="me") for n in range(5)], wait=3)
+
+    thread = threading.Thread(target=wait)
+    thread.start()
+    _until(lambda: app.state.notifier.waiting == 1)
+    with httpx.Client(base_url=url) as http:
+        # Its own message wakes the call, which finds nothing for it.
+        post(http, "w-2", "general", "mine", sender="me")
+    thread.join(timeout=10)
+    assert probed == [["w-2"]]
+    assert not app.state.notifier._fired and not app.state.notifier._waiters
+
+
 def test_a_connection_is_reusable_after_a_wait(live):
     _, url = live
     with httpx.Client(base_url=url, timeout=30) as http:
@@ -397,18 +428,114 @@ def test_the_budget_is_counted_as_the_answer_is_encoded(tmp_path):
     assert len(got["messages"]) == 1 and got["more"]
 
 
-def test_a_room_the_key_cannot_open_fails_alone_in_the_client():
+def test_one_message_the_key_cannot_open_does_not_hide_the_others():
     with make_hub(workspace=WS, key=generate_key()) as h:
         alice = h.client("alice")
-        h.client("bob").post("general", "sealed")
-        # Plaintext under the very name this key blinds `general` to over there.
-        name = WorkspaceCipher.from_key(h.key, OTHER).blind_channel("general")
-        post(h.http, OTHER, name, "not ciphertext")
-        fine, broken = alice.inbox_rooms([
-            {"workspace": WS, "channels": ["general"]},
-            {"workspace": OTHER, "channels": ["general"]},
-        ])
-    assert bodies(fine) == ["sealed"] and broken["error"] == "undecryptable"
+        bob = h.client("bob")
+        bob.post("general", "before")
+        # Plaintext under the very name the key blinds `general` to.
+        post(h.http, WS, alice.cipher.blind_channel("general"), "not ciphertext")
+        bob.post("general", "after")
+        (got,) = alice.inbox_rooms([{"workspace": WS, "channels": ["general"]}])
+    assert bodies(got) == ["before", None, "after"]
+    assert [bool(m.get("unreadable")) for m in got["messages"]] == [False, True, False]
+    assert got["next_since"] == got["messages"][-1]["seq"]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("elsewhere", [False, True])
+def test_a_whisper_to_this_client_opens_without_it_reading_the_roster_first(
+    use_async, elsewhere,
+):
+    with make_hub(workspace=WS, key=generate_key()) as h:
+        where = {"workspace": OTHER, "key": generate_key()} if elsewhere else {}
+        alice = h.async_client("alice") if use_async else h.client("alice")
+        # Alice is in that room under this client's identity.
+        there = h.client("alice", **where)
+        there.signing = alice.signing
+        there.register(name="alice")
+        bob = h.client("bob", **where)
+        bob.register(name="bob")
+        bob.agents()
+        bob.whisper(there.agent_id, "for alice only")
+        asked = [{"workspace": where.get("workspace", WS), **(
+            {"key": where["key"]} if elsewhere else {})}]
+
+        async def read():
+            async with alice:
+                return await alice.inbox_rooms(asked)
+
+        (got,) = asyncio.run(read()) if use_async else alice.inbox_rooms(asked)
+        assert bodies(got) == ["for alice only"]
+        assert not got["messages"][0].get("unreadable")
+        # Keys from another room are not kept as this room's.
+        assert not alice._peer_exchange_keys or not elsewhere
+
+
+def test_a_room_named_twice_is_refused_the_second_time(hub):
+    post(hub.http, WS, "general", "once")
+    first, second = ask(hub.http, [room(WS), room(WS, "build")])
+    assert bodies(first) == ["once"] and second["error"] == "duplicate_room"
+
+
+def test_the_channels_of_a_call_are_capped_together(hub):
+    names = [f"c{n}" for n in range(MAX_CHANNELS_PER_ROOM)]
+    full = MAX_CHANNELS_PER_CALL // MAX_CHANNELS_PER_ROOM
+    rooms = [room(f"r-{n}", *names) for n in range(full + 1)] + [room("small")]
+    results = ask(hub.http, rooms)
+    assert [r.get("error") for r in results] == (
+        [None] * full + ["too_many_channels", "too_many_channels"]
+    )
+
+
+@pytest.mark.parametrize("payload", [
+    b'{"rooms": [{}], "wait": NaN}',
+    b'{"rooms": [{}], "limit": NaN}',
+    b'{"rooms": NaN}',
+    b'[NaN]',
+])
+def test_an_unusable_number_is_a_422(hub, payload):
+    r = hub.http.post("/inbox/rooms", content=payload,
+                      headers={"content-type": "application/json"})
+    assert r.status_code == 422, r.text
+
+
+def test_only_the_post_counts_as_a_read():
+    def request(method, path):
+        return Request({"type": "http", "method": method, "path": path, "headers": [],
+                        "query_string": b"", "server": ("h", 80), "scheme": "http"})
+
+    assert _work_class(request("POST", "/inbox/rooms")) == CLASS_READ
+    assert _work_class(request("DELETE", "/board/x/inbox/rooms")) == CLASS_WRITE
+
+
+def test_many_open_calls_read_a_few_at_a_time(hub, monkeypatch):
+    lock, now, most = threading.Lock(), [0], [0]
+    real = manyrooms.collect
+
+    def counted(*args, **kwargs):
+        with lock:
+            now[0] += 1
+            most[0] = max(most[0], now[0])
+        time.sleep(0.05)
+        try:
+            return real(*args, **kwargs)
+        finally:
+            with lock:
+                now[0] -= 1
+
+    monkeypatch.setattr(manyrooms, "collect", counted)
+
+    async def many():
+        transport = httpx.ASGITransport(app=hub.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://hub") as http:
+            replies = await asyncio.gather(*[
+                http.post("/inbox/rooms", json={"rooms": [room(WS)]}) for _ in range(12)
+            ])
+        assert {r.status_code for r in replies} == {200}
+
+    asyncio.run(many())
+    assert most[0] == MAX_CONCURRENT_ROOM_READS
 
 
 def test_the_async_client(hub):

@@ -22,10 +22,10 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Sequence
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from . import __version__, manyrooms, rooms, writekey
@@ -38,6 +38,7 @@ from .config import (
     MAX_AGENT_TTL,
     MAX_AWAY_SECONDS,
     MAX_BOARD_TTL,
+    MAX_CONCURRENT_ROOM_READS,
     MAX_LEASE_TTL,
     MAX_MESSAGE_TTL,
     MAX_ROOMS_PER_CALL,
@@ -258,7 +259,7 @@ def _work_class(request: Request) -> str:
     if path.startswith("/agents/register"):
         return CLASS_ADMIT
     # A read that is a POST only so its rooms stay out of the URL.
-    if path.endswith("/inbox/rooms"):
+    if request.method == "POST" and path.endswith("/inbox/rooms"):
         return CLASS_READ
     if request.method in ("POST", "PUT", "DELETE", "PATCH"):
         return CLASS_WRITE
@@ -907,11 +908,31 @@ def create_app(
             out["unread_dms"] = unread
         return out
 
+    room_reads = asyncio.Semaphore(MAX_CONCURRENT_ROOM_READS)
+
+    async def read_rooms(work: Callable[[], Any]) -> Any:
+        """Run one step of a many-rooms call in a worker thread, few at a time.
+
+        Queued here, on the loop, so a call waiting its turn holds no thread.
+        """
+        async with room_reads:
+            return await run_in_threadpool(work)
+
     # Admission only, not `guard`: this route changes no cursor and nothing a
     # write proof protects, so there is no writer to tell from a reader.
     @app.post("/inbox/rooms", dependencies=[Depends(require_admission)])
-    async def inbox_rooms(payload: manyrooms.RoomsIn, request: Request) -> Response:
+    async def inbox_rooms(request: Request, raw: Any = Body()) -> Response:
         """Long-poll several rooms in one call, peeking. See `manyrooms.py`."""
+        # Validated here so that an error names the field and repeats nothing:
+        # the default one echoes the input, and cannot encode a NaN.
+        try:
+            payload = manyrooms.RoomsIn.model_validate(raw)
+        except ValidationError as exc:
+            names = sorted({str(e["loc"][0]) for e in exc.errors() if e["loc"]})
+            raise HTTPException(
+                status_code=422,
+                detail=f"invalid {', '.join(names)}" if names else "expected an object",
+            ) from None
         if len(payload.rooms) > MAX_ROOMS_PER_CALL:
             raise HTTPException(
                 status_code=400,
@@ -929,9 +950,10 @@ def create_app(
                 )
                 if not room.channels:
                     room.refuse("provide agent_id and/or at least one channel")
+            manyrooms.admit(asked)
             return asked
 
-        asked = await run_in_threadpool(prepare)
+        asked = await read_rooms(prepare)
         good = [room for room in asked if not room.error]
 
         def collect() -> manyrooms.Answer:
@@ -940,7 +962,7 @@ def create_app(
             )
 
         if payload.wait <= 0 or not good:
-            answer = await run_in_threadpool(collect)
+            answer = await read_rooms(collect)
         else:
             def stay_present() -> None:
                 # As `/inbox` does for a waiting agent: once, leases left alone.
@@ -952,7 +974,7 @@ def create_app(
                         ttl=DEFAULT_AGENT_TTL, renew_leases=False, now=now_fn(),
                     )
 
-            await run_in_threadpool(stay_present)
+            await read_rooms(stay_present)
 
             async def hung_up() -> None:
                 # The body is already read, so the next thing to arrive is the
@@ -963,27 +985,42 @@ def create_app(
             keys = [(r.workspace, c) for r in good for c in r.channels]
             gone = asyncio.create_task(hung_up())
             # Registered before the first read, as in `/inbox`.
-            waiter = notifier.register_keys(keys)
+            fired: set[tuple[str, str]] = set()
+            waiter = notifier.register_keys(keys, fired)
             try:
                 deadline = time.monotonic() + min(payload.wait, MAX_WAIT_SECONDS)
-                while True:
-                    answer = await run_in_threadpool(collect)
-                    remaining = deadline - time.monotonic()
-                    if answer.ready or remaining <= 0 or gone.done():
+                floor = time.monotonic() + POLL_INTERVAL_SECONDS
+                answer = await read_rooms(collect)
+                while not answer.ready and not gone.done():
+                    now = time.monotonic()
+                    if now >= deadline:
                         break
                     with meter.parked():
                         await asyncio.wait(
                             {waiter, gone},
-                            timeout=min(remaining, POLL_INTERVAL_SECONDS),
+                            timeout=max(0.0, min(deadline, floor) - now),
                             return_when=asyncio.FIRST_COMPLETED,
                         )
                     if gone.done():
                         break
+                    woken: list[manyrooms.Room] = []
                     if waiter.done():
+                        written = {workspace for workspace, _ in fired}
+                        woken = [r for r in good if r.workspace in written]
                         # Re-armed before the next read, so a write landing
                         # during it still wakes us.
                         notifier.unregister_keys(keys, waiter)
-                        waiter = notifier.register_keys(keys)
+                        fired = set()
+                        waiter = notifier.register_keys(keys, fired)
+                    if time.monotonic() >= min(deadline, floor):
+                        # The slow floor reads every room: it is what sees a
+                        # write made by another worker.
+                        floor = time.monotonic() + POLL_INTERVAL_SECONDS
+                        answer = await read_rooms(collect)
+                    elif await read_rooms(
+                        lambda rooms=woken: manyrooms.waiting(store, rooms, now=now_fn())
+                    ):
+                        answer = await read_rooms(collect)
             finally:
                 notifier.unregister_keys(keys, waiter)
                 gone.cancel()

@@ -246,7 +246,14 @@ asked:
 |---|---|
 | rooms per call | 50 (`400` `too_many_rooms`) |
 | channels named per room | 100 |
+| channels per call, all rooms together | 400, registered ones included |
 | bytes of messages per answer | 8 MiB |
+
+A room named twice answers `duplicate_room` the second time, and a room that
+would take the call past its channel budget answers `too_many_channels`.
+
+The hub reads for two of these calls at a time and queues the rest, so the call
+suits a few callers with many rooms each, not many callers.
 
 The byte budget is shared: the room given the fewest bytes is served next, and
 between equals the one with the oldest message. A room whose next message is

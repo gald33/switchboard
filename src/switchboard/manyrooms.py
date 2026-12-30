@@ -26,7 +26,11 @@ from typing import Any, Callable
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from .config import MAX_CHANNELS_PER_ROOM, MAX_ROOMS_RESPONSE_BYTES
+from .config import (
+    MAX_CHANNELS_PER_CALL,
+    MAX_CHANNELS_PER_ROOM,
+    MAX_ROOMS_RESPONSE_BYTES,
+)
 from .store import Message, Store
 
 #: SQLite's integer range; a `since` outside it cannot be bound.
@@ -84,6 +88,37 @@ def parse_room(raw: Any) -> Room:
     return Room(
         workspace=asked.workspace, agent_id=asked.agent_id,
         channels=list(asked.channels or []), since=asked.since,
+    )
+
+
+def admit(asked: list[Room]) -> None:
+    """Refuse, one by one, rooms named twice or past the call's channel budget."""
+    seen: set[str] = set()
+    channels = 0
+    for room in asked:
+        if room.error:
+            continue
+        if room.workspace in seen:
+            room.refuse("this room is already in the call", "duplicate_room")
+            continue
+        seen.add(room.workspace)
+        if channels + len(room.channels) > MAX_CHANNELS_PER_CALL:
+            room.refuse(
+                f"at most {MAX_CHANNELS_PER_CALL} channels in one call, across its rooms",
+                "too_many_channels",
+            )
+            continue
+        channels += len(room.channels)
+
+
+def waiting(store: Store, rooms: list[Room], *, now: float) -> bool:
+    """Whether any of `rooms` has a message, looking no further than the first."""
+    return any(
+        store.seqs_after(
+            workspace=room.workspace, channels=room.channels,
+            agent_id=room.agent_id, since=room.since, limit=1, now=now,
+        )
+        for room in rooms
     )
 
 

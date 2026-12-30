@@ -1188,23 +1188,51 @@ class _Base:
     def _rooms_answer(
         self, results: list[dict[str, Any]],
         openers: list[tuple[str, WorkspaceCipher | None]],
-    ) -> list[dict[str, Any]]:
-        """Open each room with its own key; one that will not open fails alone."""
-        out = []
+    ) -> tuple[list[dict[str, Any]], list[tuple[str, Any, list[dict[str, Any]]]]]:
+        """Open each room with its own key.
+
+        A message the key cannot open is marked `unreadable` and the rest are
+        read: nothing here may cost the caller the messages around it. Also
+        returns, per room, the whispers that need that room's roster.
+        """
+        out, unopened = [], []
         for result, (workspace, cipher) in zip(results, openers, strict=True):
             if "error" not in result:
-                try:
-                    self._open_response(result, cipher)
-                except DecryptionError:
-                    result = {"error": "undecryptable",
-                              "detail": "this key cannot open that room's messages"}
-                else:
-                    # Nothing is consumed by a peek, so nothing is stashed.
-                    self._open_whispers(result["messages"], stash=False)
-                    if workspace == self.workspace:
-                        self._note_unread(result)
+                self._open_response(result, cipher, frozenset({"messages"}))
+                # Nothing is consumed by a peek, so nothing is stashed.
+                opened = [m for m in result["messages"] if not m.get("unreadable")]
+                self._open_whispers(opened, stash=False)
+                whispers = [m for m in opened if m.get("unreadable")]
+                if whispers and self.signing is not None:
+                    unopened.append((workspace, cipher, whispers))
+                if workspace == self.workspace:
+                    self._note_unread(result)
             out.append({**result, "workspace": workspace})
-        return out
+        return out, unopened
+
+    def _open_with_roster(
+        self, whispers: list[dict[str, Any]], cipher: WorkspaceCipher | None,
+        agents: list[dict[str, Any]],
+    ) -> None:
+        """Open `whispers` with the exchange keys on their own room's roster.
+
+        The keys are used here and not kept: the client's caches belong to its
+        own room, and an agent id in another room may name somebody else.
+        """
+        keys: dict[str, str] = {}
+        for agent in agents:
+            key = agent.get("exchange_key")
+            if key and cipher is not None:
+                try:
+                    key = cipher.unseal_text(
+                        key, _OPEN_RESPONSE["agents"]["exchange_key"])
+                except DecryptionError:
+                    continue
+            if isinstance(key, str):
+                keys[agent.get("agent_id", "")] = key
+        for message in whispers:
+            if self._try_open_whisper(message, keys):
+                del message["unreadable"]
 
     def _note_unread(self, result: dict[str, Any]) -> dict[str, Any]:
         """Remember any `unread_dms` the hub volunteered, and pass it through.
@@ -1286,11 +1314,12 @@ class _Base:
             return
         self._stash.put(self.workspace, self.agent_id, message)
 
-    def _try_open_whisper(self, message: dict[str, Any]) -> bool:
-        """Open one stashed whisper with the keys known now. Never raises."""
+    def _try_open_whisper(self, message: dict[str, Any],
+                          keys: dict[str, str] | None = None) -> bool:
+        """Open one whisper with the keys known now, or `keys`. Never raises."""
         sender = message.get("from")
         peer_key = (
-            self._peer_exchange_keys.get(sender)
+            (self._peer_exchange_keys if keys is None else keys).get(sender)
             if self.signing is not None and sender else None
         )
         if peer_key is None:
@@ -1802,7 +1831,9 @@ class Client(_Base):
 
         Returns one dict per room, in order, each with `workspace` and either
         `error` or `messages`, `more` (read again from `next_since` now) and
-        `next_since`. `oversized` means the next message is too big for this
+        `next_since`. A message this key cannot open is `unreadable` in place. A
+        whisper that does not open has that room's roster read for it.
+        `oversized` means the next message is too big for this
         call: read that room with `inbox(since=...)`. No cursor moves. At most
         `config.MAX_ROOMS_PER_CALL` rooms, and `limit` messages per room.
 
@@ -1822,7 +1853,17 @@ class Client(_Base):
                     status=exc.status, payload=exc.payload,
                 ) from exc
             raise
-        return self._rooms_answer(result["rooms"], openers)
+        answers, unopened = self._rooms_answer(result["rooms"], openers)
+        for workspace, cipher, whispers in unopened:
+            try:
+                request = self._http.build_request(
+                    "GET", "/agents", params={"workspace": workspace})
+                response = self._http.send(request)
+                _raise_for(response)
+                self._open_with_roster(whispers, cipher, response.json()["agents"])
+            except Exception:  # noqa: BLE001 -- unopened beats losing the answer
+                pass
+        return answers
 
     def _learn_peers_before_reading(self) -> None:
         """Read the roster once, so an arriving whisper can be opened at all.
@@ -2139,7 +2180,17 @@ class AsyncClient(_Base):
                     status=exc.status, payload=exc.payload,
                 ) from exc
             raise
-        return self._rooms_answer(result["rooms"], openers)
+        answers, unopened = self._rooms_answer(result["rooms"], openers)
+        for workspace, cipher, whispers in unopened:
+            try:
+                request = self._http.build_request(
+                    "GET", "/agents", params={"workspace": workspace})
+                response = await self._http.send(request)
+                _raise_for(response)
+                self._open_with_roster(whispers, cipher, response.json()["agents"])
+            except Exception:  # noqa: BLE001 -- unopened beats losing the answer
+                pass
+        return answers
 
     async def history(self, channel: str, *, limit: int = 50,
                       workspace: str | None = None) -> list[dict[str, Any]]:
