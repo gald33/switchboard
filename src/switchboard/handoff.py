@@ -392,7 +392,13 @@ def take_delivery(hub: Client, *, wait: float = 0.0) -> dict[str, Any]:
             other.append(message)
             continue
         pointers[str(message["body"]["session_id"])] = _pointer_of(message, "inbox")
-    for message in hub.history(me, limit=200):
+    try:
+        earlier = hub.history(me, limit=200)
+    except Exception:  # noqa: BLE001
+        # `history` raises on a message it cannot open, and the inbox read
+        # above has already consumed what it returned: keep that.
+        earlier = []
+    for message in earlier:
         if not _is_pointer(message):
             continue
         sid = str(message["body"]["session_id"])

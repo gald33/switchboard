@@ -451,6 +451,35 @@ _JSON_VALUED = {"message.body", "board.value"}
 #: is not a key mismatch, and silently returning None for it would hide that.
 _TOLERATE_UNREADABLE = {"agents", "agent", "entries", "leases"}
 
+_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
+
+
+def _http_client(kind: Any, **kwargs: Any) -> Any:
+    """Build the HTTP client, turning a proxy httpx cannot use into a sentence.
+
+    The proxy URL is not repeated, because it can carry a password.
+    """
+    try:
+        return kind(**kwargs)
+    except ValueError:
+        for name, value in os.environ.items():
+            scheme, found, _ = value.partition("://")
+            if (name.lower() in ("all_proxy", "http_proxy", "https_proxy") and found
+                    and scheme.lower() not in _PROXY_SCHEMES):
+                raise SwitchboardError(
+                    f"{name} names a {scheme!r} proxy, which is not supported; use "
+                    "http://, https://, socks5:// or socks5h://"
+                ) from None
+        raise
+
+
+#: What `inbox` adds to `tolerate`. The cursor has moved by the time a body is
+#: opened, so raising would lose that message and everything read with it. The
+#: message is marked instead: an envelope this key cannot open is kept, and a
+#: value that is not an envelope at all is refused by withholding its contents.
+_KEEP_SEALED = "sealed messages"
+_SEALED = "_sealed"       # an unopenable envelope on its way to the stash
+
 
 #: One definition, in crypto.py, where the envelope is. This name stays
 #: because it is used throughout this module.
@@ -1201,6 +1230,11 @@ class _Base:
         already uses.
         """
         for message in messages:
+            if message.get("unsealed"):
+                continue                  # withheld: nothing to open or keep
+            if message.get("wrong_key"):
+                self._stash_unopened({**message, "body": message.pop(_SEALED)})
+                continue
             if message.get("type") not in WHISPER_TYPES:
                 continue
             sender = message.get("from")
@@ -1217,7 +1251,7 @@ class _Base:
                     message["body"], my_identity=self.signing,
                     peer_exchange_key=peer_key, context=WHISPER_CONTEXT,
                 )
-            except (DecryptionError, OSError):
+            except Exception:  # noqa: BLE001 -- as in `_open_response`
                 # OSError: this agent's signer (another process) stopped
                 # answering. Unopened, not an error — and stashed, like any
                 # other message this process could not read.
@@ -1232,7 +1266,22 @@ class _Base:
         self._stash.put(self.workspace, self.agent_id, message)
 
     def _try_open_whisper(self, message: dict[str, Any]) -> bool:
-        """Open one stashed whisper with the keys known now. Never raises."""
+        """Open one stashed message with the keys known now. Never raises."""
+        if message.get("wrong_key"):
+            # Sealed to a workspace key this client did not have. Tried again
+            # in case it now does, say after an upgrade.
+            if self.cipher is None:
+                return False
+            try:
+                opened = self.cipher.unseal(message["body"], "message.body")
+                if _is_labelled(opened):
+                    message["channel"], opened = opened["ch"], opened["b"]
+            except Exception:  # noqa: BLE001 -- never raises
+                return False
+            message["body"] = opened
+            del message["wrong_key"]
+            if message.get("type") not in WHISPER_TYPES:
+                return True
         sender = message.get("from")
         peer_key = (
             self._peer_exchange_keys.get(sender)
@@ -1245,7 +1294,7 @@ class _Base:
                 message["body"], my_identity=self.signing,
                 peer_exchange_key=peer_key, context=WHISPER_CONTEXT,
             )
-        except (DecryptionError, OSError):
+        except Exception:  # noqa: BLE001 -- never raises
             return False
         return True
 
@@ -1470,14 +1519,48 @@ class _Base:
                 for field, context in fields.items():
                     if item.get(field) is None:
                         continue
+                    sealed, channel = item[field], item.get("channel")
                     try:
                         opened = (
                             cipher.unseal(item[field], context)
                             if context in _JSON_VALUED
                             else cipher.unseal_text(item[field], context)
                         )
-                    except DecryptionError:
-                        if key not in tolerate:
+                        if context == "message.body" and _is_labelled(opened):
+                            # Restore the readable channel name that travelled
+                            # sealed alongside the body.
+                            item["channel"] = opened["ch"]
+                            block = opened.get("s")
+                            opened = opened["b"]
+                            item[field] = opened
+                            self._verify_message(item, block)
+                            continue
+                        if context == "board.value" and _board_labelled(opened):
+                            # Restore the readable key that travelled sealed
+                            # alongside the value; `hub_key` still holds the token.
+                            item["key"] = opened["k"]
+                            item[field] = opened["v"]
+                            continue
+                        item[field] = opened
+                    except Exception as exc:  # noqa: BLE001
+                        if key == "messages" and _KEEP_SEALED in tolerate:
+                            # Whatever it raised: the cursor has moved, so one
+                            # malformed message must not cost the whole read.
+                            item["channel"] = channel
+                            item["unreadable"] = True
+                            item[field] = None
+                            item.pop("signature", None)
+                            if looks_sealed(sealed):
+                                item["wrong_key"] = True
+                                # For the stash only; `_open_whispers` takes it
+                                # out before anything is returned. A sender
+                                # without the key can shape its plaintext like
+                                # an envelope, so it is never shown as `body`.
+                                item[_SEALED] = sealed
+                            else:
+                                item["unsealed"] = True
+                            continue
+                        if not isinstance(exc, DecryptionError) or key not in tolerate:
                             raise
                         # A peer on a different key. Mark it and keep going, so
                         # the roster still lists everyone and the mismatch can
@@ -1485,22 +1568,6 @@ class _Base:
                         item[field] = None
                         item["unreadable"] = True
                         continue
-                    if context == "message.body" and _is_labelled(opened):
-                        # Restore the readable channel name that travelled
-                        # sealed alongside the body.
-                        item["channel"] = opened["ch"]
-                        block = opened.get("s")
-                        opened = opened["b"]
-                        item[field] = opened
-                        self._verify_message(item, block)
-                        continue
-                    if context == "board.value" and _board_labelled(opened):
-                        # Restore the readable key that travelled sealed
-                        # alongside the value; `hub_key` still holds the token.
-                        item["key"] = opened["k"]
-                        item[field] = opened["v"]
-                        continue
-                    item[field] = opened
 
         # Only now: `pubkey` is sealed like every other field, so learning
         # keys before this loop would cache ciphertext. Doing it here rather
@@ -1538,7 +1605,8 @@ class Client(_Base):
         """
         super().__init__(config, agent_id=agent_id, key=key)
         self._owns_http = http is None
-        self._http = http if http is not None else httpx.Client(
+        self._http = http if http is not None else _http_client(
+            httpx.Client,
             base_url=self.config.url,
             headers=_headers(self.config.effective_token()),
             timeout=timeout,
@@ -1730,7 +1798,8 @@ class Client(_Base):
         if since is not None:
             params["since"] = since
         self._learn_peers_before_reading()
-        messages = self._call("GET", "/inbox", cipher=cipher, params=params)["messages"]
+        messages = self._call("GET", "/inbox", cipher=cipher, params=params,
+                              tolerate=frozenset({_KEEP_SEALED}))["messages"]
         fresh = self._open_whispers(messages)
         # Anything the stash can open now goes first: it arrived first, and a
         # reader that stops at the newest thing would miss it twice.
@@ -1881,7 +1950,8 @@ class AsyncClient(_Base):
         """
         super().__init__(config, agent_id=agent_id, key=key)
         self._owns_http = http is None
-        self._http = http if http is not None else httpx.AsyncClient(
+        self._http = http if http is not None else _http_client(
+            httpx.AsyncClient,
             base_url=self.config.url,
             headers=_headers(self.config.effective_token()),
             timeout=timeout,
@@ -2033,7 +2103,8 @@ class AsyncClient(_Base):
             params["channel"] = list(channels)
         if since is not None:
             params["since"] = since
-        result = await self._call("GET", "/inbox", cipher=cipher, params=params)
+        result = await self._call("GET", "/inbox", cipher=cipher, params=params,
+                                  tolerate=frozenset({_KEEP_SEALED}))
         return self._open_whispers(result["messages"])
 
     async def history(self, channel: str, *, limit: int = 50,
