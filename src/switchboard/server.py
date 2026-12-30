@@ -1017,7 +1017,7 @@ def create_app(
                         # write made by another worker.
                         floor = time.monotonic() + POLL_INTERVAL_SECONDS
                         answer = await read_rooms(collect)
-                    elif await read_rooms(
+                    elif woken and await read_rooms(
                         lambda rooms=woken: manyrooms.waiting(store, rooms, now=now_fn())
                     ):
                         answer = await read_rooms(collect)
