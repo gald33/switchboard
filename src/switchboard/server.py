@@ -361,22 +361,20 @@ def create_app(
     perimeter = perimeter or Perimeter(config.token)
 
     async def _requested_workspace(request: Request) -> str | None:
-        """The workspace this request is about, from wherever it carries it.
+        """The workspace this request is about, from where its handler reads it:
+        the body for POST, PUT and PATCH, the query for everything else.
 
         Reading the body here is safe: Starlette caches it on the Request, so
         FastAPI's own parsing of the same request still sees it.
         """
-        if "workspace" in request.query_params:
-            return request.query_params["workspace"]
-        if request.method in ("POST", "PUT", "PATCH"):
-            body = await request.body()
-            if body:
-                try:
-                    payload = json.loads(body)
-                except ValueError:
-                    return None
-                if isinstance(payload, dict) and isinstance(payload.get("workspace"), str):
-                    return payload["workspace"]
+        if request.method not in ("POST", "PUT", "PATCH"):
+            return request.query_params.get("workspace")
+        try:
+            payload = json.loads(await request.body())
+        except ValueError:
+            return None
+        if isinstance(payload, dict) and isinstance(payload.get("workspace"), str):
+            return payload["workspace"]
         return None
 
     async def require_admission(
