@@ -29,12 +29,21 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from .config import (
     MAX_CHANNELS_PER_CALL,
     MAX_CHANNELS_PER_ROOM,
+    MAX_MESSAGES_PER_CALL,
     MAX_ROOMS_RESPONSE_BYTES,
 )
 from .store import Message, Store
 
 #: SQLite's integer range; a `since` outside it cannot be bound.
 _INT64 = 2**63
+
+
+class Busy(Exception):
+    """No turn to read came soon enough."""
+
+
+class HungUp(Exception):
+    """The caller left; there is nobody to read for."""
 
 
 class RoomsIn(BaseModel):
@@ -155,8 +164,10 @@ def collect(
     now: float,
     dump: Callable[[Message], dict[str, Any]],
     budget: int = MAX_ROOMS_RESPONSE_BYTES,
+    count: int = MAX_MESSAGES_PER_CALL,
 ) -> Answer:
     """Read every room once and build the response."""
+    limit = min(limit, count)
     readings: dict[int, _Reading] = {}
     for index, room in enumerate(asked):
         if room.error:
@@ -171,7 +182,8 @@ def collect(
     queue = [(0, r.seqs[0], i) for i, r in readings.items() if r.seqs]
     heapq.heapify(queue)
     left = budget
-    while queue:
+    # A room still queued when the count runs out is left with `more`.
+    while queue and count:
         _, seq, index = heapq.heappop(queue)
         reading = readings[index]
         message = store.message(seq)
@@ -187,6 +199,7 @@ def collect(
                 reading.oversized = not reading.messages and len(encoded) > budget
                 continue
             left -= len(encoded)
+            count -= 1
             reading.used += len(encoded)
             reading.messages.append(encoded)
             reading.last_seq = seq

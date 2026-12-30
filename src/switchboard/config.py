@@ -90,10 +90,15 @@ MAX_WAIT_SECONDS = 25.0
 MAX_ROOMS_PER_CALL = 50
 MAX_CHANNELS_PER_ROOM = 100
 MAX_CHANNELS_PER_CALL = 400
+MAX_MESSAGES_PER_CALL = 1000
 MAX_ROOMS_RESPONSE_BYTES = 8 * 1024 * 1024
 #: How many of those calls may be reading at once, so that however many are
 #: open they leave the worker threads to the hub's other requests.
 MAX_CONCURRENT_ROOM_READS = 2
+#: How long a call waits for its turn to read before it is told to come back,
+#: and how long it is told to stay away.
+ROOM_READ_QUEUE_SECONDS = 5.0
+ROOM_READ_RETRY_SECONDS = 2.0
 
 # A waiting reader is woken directly by any write to a channel it cares about
 # (see notify.py), so it does not poll in order to find messages. It still

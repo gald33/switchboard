@@ -248,12 +248,16 @@ asked:
 | channels named per room | 100 |
 | channels per call, all rooms together | 400, registered ones included |
 | bytes of messages per answer | 8 MiB |
+| messages per answer, all rooms together | 1000 |
 
 A room named twice answers `duplicate_room` the second time, and a room that
 would take the call past its channel budget answers `too_many_channels`.
 
 The hub reads for two of these calls at a time and queues the rest, so the call
-suits a few callers with many rooms each, not many callers.
+suits a few callers with many rooms each, not many callers. A call that gets no
+turn within 5 seconds answers `429` (`work_class` is `many_rooms`) with
+`retry_after`; the Python client asks again three times. Time queued counts
+against `wait`.
 
 The byte budget is shared: the room given the fewest bytes is served next, and
 between equals the one with the oldest message. A room whose next message is

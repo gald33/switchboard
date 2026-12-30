@@ -7,12 +7,14 @@ one, the MCP bridge uses the async one.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import platform
 import secrets
 import socket
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Sequence
@@ -80,6 +82,23 @@ class ReadOnlyRoom(SwitchboardError):
 
 class ManyRoomsUnsupported(SwitchboardError):
     """The hub has no `POST /inbox/rooms`: read one room per call with `inbox`."""
+
+
+#: How often `inbox_rooms` asks again of a hub too busy to read for it.
+_ROOMS_BUSY_RETRIES = 3
+
+
+def _rooms_busy_delay(exc: SwitchboardError, attempt: int) -> float | None:
+    """How long to wait before asking again, or None to give the error up."""
+    payload = exc.payload if isinstance(exc.payload, dict) else {}
+    if exc.status != 429 or attempt >= _ROOMS_BUSY_RETRIES:
+        return None
+    if payload.get("work_class") != "many_rooms":
+        return None
+    try:
+        return min(max(float(payload.get("retry_after", 1)), 0.0), 30.0)
+    except (TypeError, ValueError):
+        return None
 
 
 class UnknownPeerExchangeKey(SwitchboardError):
@@ -1840,19 +1859,30 @@ class Client(_Base):
         Raises `ManyRoomsUnsupported` on a hub without the call; `inbox` with
         one room per call works on every hub. See `docs/api.md` for what
         naming rooms together tells the hub.
+
+        A hub too busy to read says so with a 429; this asks again a few times,
+        then raises it.
         """
         wire, openers = self._rooms_request(rooms)
-        try:
-            # Sealed and blinded per room above, and opened per room below.
-            result = self._call("POST", "/inbox/rooms", cipher=None,
-                                json={"rooms": wire, "wait": wait, "limit": limit})
-        except SwitchboardError as exc:
-            if exc.status in (404, 405):
-                raise ManyRoomsUnsupported(
-                    "this hub cannot read several rooms in one call",
-                    status=exc.status, payload=exc.payload,
-                ) from exc
-            raise
+        attempt = 0
+        while True:
+            try:
+                # Sealed and blinded per room above, and opened per room below.
+                result = self._call(
+                    "POST", "/inbox/rooms", cipher=None,
+                    json={"rooms": wire, "wait": wait, "limit": limit})
+                break
+            except SwitchboardError as exc:
+                if exc.status in (404, 405):
+                    raise ManyRoomsUnsupported(
+                        "this hub cannot read several rooms in one call",
+                        status=exc.status, payload=exc.payload,
+                    ) from exc
+                delay = _rooms_busy_delay(exc, attempt)
+                if delay is None:
+                    raise
+                attempt += 1
+                time.sleep(delay)
         answers, unopened = self._rooms_answer(result["rooms"], openers)
         for workspace, cipher, whispers in unopened:
             try:
@@ -2169,17 +2199,25 @@ class AsyncClient(_Base):
                           limit: int = 100) -> list[dict[str, Any]]:
         """See `Client.inbox_rooms`."""
         wire, openers = self._rooms_request(rooms)
-        try:
-            result = await self._call(
-                "POST", "/inbox/rooms", cipher=None,
-                json={"rooms": wire, "wait": wait, "limit": limit})
-        except SwitchboardError as exc:
-            if exc.status in (404, 405):
-                raise ManyRoomsUnsupported(
-                    "this hub cannot read several rooms in one call",
-                    status=exc.status, payload=exc.payload,
-                ) from exc
-            raise
+        attempt = 0
+        while True:
+            try:
+                # Sealed and blinded per room above, and opened per room below.
+                result = await self._call(
+                    "POST", "/inbox/rooms", cipher=None,
+                    json={"rooms": wire, "wait": wait, "limit": limit})
+                break
+            except SwitchboardError as exc:
+                if exc.status in (404, 405):
+                    raise ManyRoomsUnsupported(
+                        "this hub cannot read several rooms in one call",
+                        status=exc.status, payload=exc.payload,
+                    ) from exc
+                delay = _rooms_busy_delay(exc, attempt)
+                if delay is None:
+                    raise
+                attempt += 1
+                await asyncio.sleep(delay)
         answers, unopened = self._rooms_answer(result["rooms"], openers)
         for workspace, cipher, whispers in unopened:
             try:

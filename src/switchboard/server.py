@@ -44,6 +44,8 @@ from .config import (
     MAX_ROOMS_PER_CALL,
     MAX_WAIT_SECONDS,
     POLL_INTERVAL_SECONDS,
+    ROOM_READ_QUEUE_SECONDS,
+    ROOM_READ_RETRY_SECONDS,
     ServerConfig,
     clamp_ttl,
 )
@@ -910,13 +912,39 @@ def create_app(
 
     room_reads = asyncio.Semaphore(MAX_CONCURRENT_ROOM_READS)
 
-    async def read_rooms(work: Callable[[], Any]) -> Any:
-        """Run one step of a many-rooms call in a worker thread, few at a time.
+    @contextlib.asynccontextmanager
+    async def read_turn(gone: asyncio.Task[None], patience: float):
+        """A turn to read for one many-rooms call, few of which read at once.
 
         Queued here, on the loop, so a call waiting its turn holds no thread.
+        Raises `manyrooms.Busy` when no turn comes within `patience`, and `HungUp` when
+        the caller leaves first, so nothing is read for nobody.
         """
-        async with room_reads:
-            return await run_in_threadpool(work)
+        if gone.done():
+            raise manyrooms.HungUp
+        turn = asyncio.ensure_future(room_reads.acquire())
+        try:
+            # One pass of the loop takes a free turn, however short `patience`.
+            await asyncio.sleep(0)
+            if not turn.done():
+                await asyncio.wait(
+                    {turn, gone}, timeout=max(0.0, patience),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+        finally:
+            if not turn.done():
+                turn.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await turn
+        try:
+            if gone.done():
+                raise manyrooms.HungUp
+            if turn.cancelled():
+                raise manyrooms.Busy
+            yield
+        finally:
+            if not turn.cancelled():
+                room_reads.release()
 
     # Admission only, not `guard`: this route changes no cursor and nothing a
     # write proof protects, so there is no writer to tell from a reader.
@@ -940,8 +968,41 @@ def create_app(
                         "detail": f"at most {MAX_ROOMS_PER_CALL} rooms in one call"},
             )
 
-        def prepare() -> list[manyrooms.Room]:
-            asked = [manyrooms.parse_room(raw) for raw in payload.rooms]
+        async def hung_up() -> None:
+            # The body is already read, so the next thing to arrive is the
+            # caller going away.
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+
+        gone = asyncio.create_task(hung_up())
+        try:
+            body = await _answer_rooms(payload, gone)
+        except manyrooms.Busy:
+            raise HTTPException(
+                status_code=429,
+                detail={"error": "busy", "work_class": "many_rooms",
+                        "retry_after": ROOM_READ_RETRY_SECONDS},
+                headers={"Retry-After": str(int(ROOM_READ_RETRY_SECONDS) or 1)},
+            ) from None
+        except manyrooms.HungUp:
+            return Response(status_code=204)
+        finally:
+            gone.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await gone
+        return Response(content=body, media_type="application/json")
+
+    async def _answer_rooms(
+        payload: manyrooms.RoomsIn, gone: asyncio.Task[None]
+    ) -> bytes:
+        # From here, so that time spent queued counts against `wait`.
+        deadline = time.monotonic() + min(payload.wait, MAX_WAIT_SECONDS)
+        asked: list[manyrooms.Room] = []
+        good: list[manyrooms.Room] = []
+
+        def prepare() -> None:
+            for raw in payload.rooms:
+                asked.append(manyrooms.parse_room(raw))
             for room in asked:
                 if room.error:
                     continue
@@ -951,82 +1012,82 @@ def create_app(
                 if not room.channels:
                     room.refuse("provide agent_id and/or at least one channel")
             manyrooms.admit(asked)
-            return asked
+            good.extend(room for room in asked if not room.error)
 
-        asked = await read_rooms(prepare)
-        good = [room for room in asked if not room.error]
+        def stay_present() -> None:
+            # As `/inbox` does for a waiting agent: once, leases left alone.
+            for workspace, agent_id in {
+                (r.workspace, r.agent_id) for r in good if r.agent_id
+            }:
+                store.heartbeat(
+                    workspace=workspace, agent_id=agent_id,
+                    ttl=DEFAULT_AGENT_TTL, renew_leases=False, now=now_fn(),
+                )
 
         def collect() -> manyrooms.Answer:
             return manyrooms.collect(
                 store, asked, limit=payload.limit, now=now_fn(), dump=dump_message
             )
 
-        if payload.wait <= 0 or not good:
-            answer = await read_rooms(collect)
-        else:
-            def stay_present() -> None:
-                # As `/inbox` does for a waiting agent: once, leases left alone.
-                for workspace, agent_id in {
-                    (r.workspace, r.agent_id) for r in good if r.agent_id
-                }:
-                    store.heartbeat(
-                        workspace=workspace, agent_id=agent_id,
-                        ttl=DEFAULT_AGENT_TTL, renew_leases=False, now=now_fn(),
+        keys: list[tuple[str, str]] = []
+        fired: set[tuple[str, str]] = set()
+        waiter: asyncio.Future[None] | None = None
+        try:
+            async with read_turn(gone, ROOM_READ_QUEUE_SECONDS):
+                await run_in_threadpool(prepare)
+                if payload.wait > 0 and good:
+                    await run_in_threadpool(stay_present)
+                    keys = [(r.workspace, c) for r in good for c in r.channels]
+                    # Registered before the first read, as in `/inbox`.
+                    waiter = notifier.register_keys(keys, fired)
+                answer = await run_in_threadpool(collect)
+            if waiter is None:
+                return answer.body
+
+            floor = time.monotonic() + POLL_INTERVAL_SECONDS
+            while not answer.ready and not gone.done():
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+                with meter.parked():
+                    await asyncio.wait(
+                        {waiter, gone},
+                        timeout=max(0.0, min(deadline, floor) - now),
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
-
-            await read_rooms(stay_present)
-
-            async def hung_up() -> None:
-                # The body is already read, so the next thing to arrive is the
-                # caller going away.
-                while (await request.receive())["type"] != "http.disconnect":
-                    pass
-
-            keys = [(r.workspace, c) for r in good for c in r.channels]
-            gone = asyncio.create_task(hung_up())
-            # Registered before the first read, as in `/inbox`.
-            fired: set[tuple[str, str]] = set()
-            waiter = notifier.register_keys(keys, fired)
-            try:
-                deadline = time.monotonic() + min(payload.wait, MAX_WAIT_SECONDS)
-                floor = time.monotonic() + POLL_INTERVAL_SECONDS
-                answer = await read_rooms(collect)
-                while not answer.ready and not gone.done():
-                    now = time.monotonic()
-                    if now >= deadline:
-                        break
-                    with meter.parked():
-                        await asyncio.wait(
-                            {waiter, gone},
-                            timeout=max(0.0, min(deadline, floor) - now),
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                    if gone.done():
-                        break
-                    woken: list[manyrooms.Room] = []
-                    if waiter.done():
-                        written = {workspace for workspace, _ in fired}
-                        woken = [r for r in good if r.workspace in written]
-                        # Re-armed before the next read, so a write landing
-                        # during it still wakes us.
-                        notifier.unregister_keys(keys, waiter)
-                        fired = set()
-                        waiter = notifier.register_keys(keys, fired)
-                    if time.monotonic() >= min(deadline, floor):
-                        # The slow floor reads every room: it is what sees a
-                        # write made by another worker.
-                        floor = time.monotonic() + POLL_INTERVAL_SECONDS
-                        answer = await read_rooms(collect)
-                    elif woken and await read_rooms(
-                        lambda rooms=woken: manyrooms.waiting(store, rooms, now=now_fn())
-                    ):
-                        answer = await read_rooms(collect)
-            finally:
+                if gone.done():
+                    break
+                woken: list[manyrooms.Room] = []
+                if waiter.done():
+                    written = {workspace for workspace, _ in fired}
+                    woken = [r for r in good if r.workspace in written]
+                    # Re-armed before the next read, so a write landing during
+                    # it still wakes us.
+                    notifier.unregister_keys(keys, waiter)
+                    fired = set()
+                    waiter = notifier.register_keys(keys, fired)
+                slow = time.monotonic() >= min(deadline, floor)
+                if not slow and not woken:
+                    continue
+                if slow:
+                    # The slow floor reads every room: it is what sees a write
+                    # made by another worker.
+                    floor = time.monotonic() + POLL_INTERVAL_SECONDS
+                patience = min(ROOM_READ_QUEUE_SECONDS, deadline - time.monotonic())
+                try:
+                    async with read_turn(gone, patience):
+                        if slow or await run_in_threadpool(
+                            manyrooms.waiting, store, woken, now=now_fn()
+                        ):
+                            answer = await run_in_threadpool(collect)
+                except manyrooms.Busy:
+                    # The caller already has a turn's worth of answer, and a
+                    # peek loses nothing: wait for the next chance.
+                    continue
+            return answer.body
+        finally:
+            if waiter is not None:
                 notifier.unregister_keys(keys, waiter)
-                gone.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await gone
-        return Response(content=answer.body, media_type="application/json")
 
     @app.get("/channels", dependencies=guard)
     def channels(workspace: str = "default") -> dict[str, Any]:

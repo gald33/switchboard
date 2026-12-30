@@ -15,11 +15,13 @@ import uvicorn
 from fastapi import Request
 
 from switchboard import manyrooms
-from switchboard.client import ManyRoomsUnsupported
+from switchboard import server as server_module
+from switchboard.client import ManyRoomsUnsupported, SwitchboardError
 from switchboard.config import (
     MAX_CHANNELS_PER_CALL,
     MAX_CHANNELS_PER_ROOM,
     MAX_CONCURRENT_ROOM_READS,
+    MAX_MESSAGES_PER_CALL,
     MAX_ROOMS_PER_CALL,
     MAX_ROOMS_RESPONSE_BYTES,
 )
@@ -547,3 +549,119 @@ def test_the_async_client(hub):
 
     (got,) = asyncio.run(read())
     assert bodies(got) == ["hello"]
+
+
+def test_the_messages_of_a_call_are_capped_together_and_none_is_lost(hub):
+    store: Store = hub.app.state.store
+    each = MAX_MESSAGES_PER_CALL // 2 + 100
+    for name in ("r-0", "r-1"):
+        for i in range(each):
+            store.post(workspace=name, channel="general", sender="x", body=i,
+                       ttl=60, now=hub.clock())
+    rooms = [room("r-0"), room("r-1")]
+    seen: dict[str, list] = {"r-0": [], "r-1": []}
+    for turn in range(2):
+        results = ask(hub.http, rooms, limit=1000)
+        assert sum(len(r["messages"]) for r in results) <= MAX_MESSAGES_PER_CALL
+        for asked, got in zip(rooms, results, strict=True):
+            seen[asked["workspace"]] += bodies(got)
+            asked["since"] = got["next_since"]
+            assert got["more"] == (turn == 0)
+    assert seen == {"r-0": list(range(each)), "r-1": list(range(each))}
+
+
+def _held_reads(monkeypatch):
+    """Make every read stall until released, and count the reads begun."""
+    release, begun = threading.Event(), []
+    real = manyrooms.collect
+
+    def held(store, asked, **kwargs):
+        begun.append(asked[0].workspace)
+        release.wait(10)
+        return real(store, asked, **kwargs)
+
+    monkeypatch.setattr(manyrooms, "collect", held)
+    return release, begun
+
+
+def _call(url, rooms, *, timeout=30.0, **extra):
+    with httpx.Client(timeout=timeout) as http:
+        return http.post(f"{url}/inbox/rooms", json={"rooms": rooms, **extra})
+
+
+def _fill_the_turns(url, begun):
+    threads = [
+        threading.Thread(target=_call, args=(url, [room(f"held-{n}")]))
+        for n in range(MAX_CONCURRENT_ROOM_READS)
+    ]
+    for thread in threads:
+        thread.start()
+    _until(lambda: len(begun) == MAX_CONCURRENT_ROOM_READS)
+    return threads
+
+
+def test_a_call_that_gets_no_turn_is_told_to_come_back(live, monkeypatch):
+    _, url = live
+    monkeypatch.setattr(server_module, "ROOM_READ_QUEUE_SECONDS", 0.2)
+    release, begun = _held_reads(monkeypatch)
+    threads = _fill_the_turns(url, begun)
+    r = _call(url, [room("late")], wait=20)
+    release.set()
+    for thread in threads:
+        thread.join(10)
+    assert r.status_code == 429 and r.headers["retry-after"]
+    assert r.json()["work_class"] == "many_rooms"
+    assert "late" not in begun
+
+
+def test_nothing_is_read_for_a_caller_who_left_the_queue(live, monkeypatch):
+    _, url = live
+    release, begun = _held_reads(monkeypatch)
+    threads = _fill_the_turns(url, begun)
+    with pytest.raises(httpx.ReadTimeout):
+        _call(url, [room("left")], timeout=0.3)
+    time.sleep(0.2)
+    release.set()
+    for thread in threads:
+        thread.join(10)
+    # A later call gets its turn, so the one given up was passed over.
+    _call(url, [room("next")]).raise_for_status()
+    assert "left" not in begun and "next" in begun
+
+
+def test_time_queued_counts_against_the_wait(live, monkeypatch):
+    _, url = live
+    release, begun = _held_reads(monkeypatch)
+    threads = _fill_the_turns(url, begun)
+    timer = threading.Timer(1.0, release.set)
+    timer.start()
+    started = time.monotonic()
+    r = _call(url, [room("q")], wait=1.5)
+    for thread in threads:
+        thread.join(10)
+    assert r.status_code == 200
+    assert time.monotonic() - started < 2.3
+
+
+@pytest.mark.parametrize("refusals", [1, 4])
+def test_the_client_asks_a_busy_hub_again(hub, monkeypatch, refusals):
+    client = hub.client("alice")
+    seen: list = []
+
+    def busy_hub(request):
+        seen.append(request)
+        if len(seen) <= refusals:
+            return httpx.Response(429, json={
+                "error": "busy", "work_class": "many_rooms", "retry_after": 0})
+        return httpx.Response(200, json={"rooms": [
+            {"messages": [], "more": False, "next_since": None}]})
+
+    client._http = httpx.Client(transport=httpx.MockTransport(busy_hub),
+                                base_url="http://hub")
+    if refusals > 3:
+        with pytest.raises(SwitchboardError) as raised:
+            client.inbox_rooms([{"workspace": WS}])
+        assert raised.value.status == 429 and len(seen) == 4
+    else:
+        client.inbox_rooms([{"workspace": WS}])
+        assert len(seen) == 2
