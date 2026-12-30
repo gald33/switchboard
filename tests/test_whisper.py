@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import pytest
 
-from switchboard.client import UnknownPeerExchangeKey
+from switchboard.client import PeerKeyChanged, UnknownPeerExchangeKey
 from switchboard.crypto import (
     LEGACY_WHISPER_CONTEXT,
     LEGACY_WHISPER_LABEL,
@@ -470,3 +470,126 @@ class _NoClose:
 
     def __exit__(self, *exc):
         return False
+
+
+# --- a peer whose exchange key changes under them ----------------------------
+
+
+def _reannounce(h, victim: str):
+    """Somebody else with the room key, announcing as `victim` under its own
+    exchange key while keeping the signing key the roster already showed."""
+    seen = next(a for a in h.client("looker").agents() if a["name"] == victim)
+    other = h.client(victim)
+    other.signing = SigningIdentity.generate()
+    original = other.signing.public_key
+    other._call("POST", "/agents/register", json={
+        "workspace": WS, "agent_id": other.agent_id, "name": victim, "kind": "x",
+        "channels": None, "meta": {}, "pubkey": seen.get("pubkey") or original,
+        "exchange_key": other.exchange_key, "branch": None, "task": None,
+        "ttl": None, "back_in": None})
+    return other
+
+
+@pytest.mark.parametrize("later", [0, 90])
+def test_a_changed_exchange_key_is_not_whispered_to(key, later):
+    with make_hub(workspace=WS, key=key) as h:
+        alice, bob = h.client("alice"), h.client("bob")
+        alice.register(name="alice")
+        bob.register(name="bob", ttl=600)
+        alice.agents()
+        h.advance(later)
+        impostor = _reannounce(h, "bob")
+        [entry] = [a for a in alice.agents() if a["name"] == "bob"]
+        assert entry["exchange_key_changed"] is True
+        with pytest.raises(PeerKeyChanged, match="exchange key"):
+            alice.whisper(bob.agent_id, "for bob only")
+        impostor.agents()
+        assert impostor.inbox() == []
+
+
+def test_a_restarted_peer_is_whispered_to_once_accepted(key, tmp_path):
+    with make_hub(workspace=WS, key=key) as h:
+        h.stash_db = str(tmp_path / "stash.db")
+        alice, bob = h.client("alice"), h.client("bob")
+        alice.register(name="alice")
+        bob.register(name="bob")
+        alice.agents()
+        restarted = h.client("bob")
+        restarted.register(name="bob")
+        restarted.agents()
+        restarted.whisper(alice.agent_id, "back again")
+        alice.agents()
+        [held] = alice.inbox()
+        assert held["unreadable"] and held["sender_key_changed"]
+
+        assert alice.accept_peer_key(bob.agent_id) is True
+        [got] = alice.inbox()
+        assert got["body"] == "back again"
+        alice.whisper(bob.agent_id, "welcome back")
+        assert restarted.inbox()[0]["body"] == "welcome back"
+
+
+@pytest.mark.parametrize("problem", ["unreadable", "no_key", "no_roster", "absent"])
+def test_the_missing_key_error_says_only_what_was_seen(key, monkeypatch, problem):
+    with make_hub(workspace=WS, key=key) as h:
+        alice = h.client("alice")
+        bob = h.client("bob")
+        if problem == "no_key":
+            bob.signing = None
+        if problem != "absent":
+            bob.register(name="bob")
+        if problem == "unreadable":
+            monkeypatch.setattr(
+                alice, "agents", lambda **kw: alice.note_peer_keys(
+                    [{"agent_id": bob.agent_id, "unreadable": True, "exchange_key": None}]) or [
+                    {"agent_id": bob.agent_id, "unreadable": True, "exchange_key": None}])
+        if problem == "no_roster":
+            def fail(**kw):
+                raise OSError("down")
+            monkeypatch.setattr(alice, "agents", fail)
+        with pytest.raises(UnknownPeerExchangeKey) as raised:
+            alice.whisper(bob.agent_id, "hi")
+        expected = {"unreadable": "cannot open", "no_key": "published no exchange key",
+                    "no_roster": "roster could not be read", "absent": "was not on it"}
+        assert expected[problem] in str(raised.value)
+        assert ("was not on it" in str(raised.value)) == (problem == "absent")
+
+
+@pytest.mark.asyncio
+async def test_the_async_whisper_reads_the_roster_before_saying_who_is_on_it(key):
+    import httpx
+
+    from switchboard import AsyncClient
+
+    with make_hub(workspace=WS, key=key) as h:
+        bob = h.client("bob")
+        bob.register(name="bob")
+        alice = AsyncClient(
+            h.client_config(agent_id="alice"), agent_id="alice",
+            http=httpx.AsyncClient(transport=httpx.ASGITransport(app=h.app), base_url=h.url))
+        assert await alice.whisper(bob.agent_id, "hi")
+        await alice.aclose()
+
+
+def test_the_whisper_tool_refuses_a_changed_key_until_told(key, monkeypatch):
+    from test_mcp import call, make_bridge
+
+    from switchboard import mcp_server
+
+    with make_hub(workspace=WS, key=key) as h:
+        monkeypatch.setattr(mcp_server, "Client", h.client_class())
+        bridge = make_bridge(h, "alice")
+        bob = h.client("bob")
+        bob.register(name="bob")
+        call(bridge, "roster")
+        restarted = h.client("bob")
+        restarted.register(name="bob")
+        roster, _ = call(bridge, "roster")
+        [entry] = [a for a in roster["agents"] if a["agent_id"] == bob.agent_id]
+        assert entry["exchange_key_changed"] is True
+
+        refused, is_error = call(bridge, "whisper", to=bob.agent_id, message="x")
+        assert is_error and refused["error"] == "peer_key_changed"
+        sent, is_error = call(bridge, "whisper", to=bob.agent_id, message="x",
+                              accept_changed_peer=True)
+        assert not is_error and sent["sent"] is True

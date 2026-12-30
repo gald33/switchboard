@@ -40,7 +40,7 @@ from test_mcp_http import rpc, send
 from switchboard import bridge_links, mcp_server
 from switchboard.bridge_links import Keyring, LinkError, LinkStore, OAuthServer
 from switchboard.crypto import generate_key
-from switchboard.invite import Invite, InviteError
+from switchboard.invite import PROBE_SENTINEL, Invite, InviteError
 from switchboard.mcp_server import HostedBridges, hosted_relay, make_hosted_server
 
 ISSUER = "https://bridge.example"
@@ -333,6 +333,13 @@ def sign_in(server, invites: str) -> dict:
     return {**token.json(), "client_id": client_id}
 
 
+def keyless(hub, **fields) -> str:  # noqa: F811
+    """A key-less, id-less invite with the proof-of-room `switchboard invite`
+    leaves, which a linked default key has to pass."""
+    hub.client("inviter").board_set("coord/join-probe/t", PROBE_SENTINEL, ttl=86400)
+    return invite_for(hub, key=None, probe="coord/join-probe/t", **fields)
+
+
 def front(server, tool_name: str, token: str | None = None, **arguments):
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     response = send(server, path="/mcp", headers=headers,
@@ -427,7 +434,7 @@ def test_signed_in_a_key_less_invite_is_a_working_agent(signed, hub):  # noqa: F
     server, _, _ = signed
     tokens = sign_in(server, invite_for(hub))
     joined = front(server, "join_room", tokens["access_token"],
-                   invite=invite_for(hub, key=None, token=None))
+                   invite=keyless(hub, token=None))
     data, result = payload(joined)
     assert not result["isError"], data
     assert data["encrypted"] is True and data["key_from"] == "your linked keys"
@@ -454,9 +461,9 @@ def test_the_same_person_is_the_same_agent_across_conversations(signed, hub):  #
     server, _, _ = signed
     tokens = sign_in(server, invite_for(hub))
     one, _ = payload(front(server, "join_room", tokens["access_token"],
-                           invite=invite_for(hub, key=None, note="a")))
+                           invite=keyless(hub, note="a")))
     two, _ = payload(front(server, "join_room", tokens["access_token"],
-                           invite=invite_for(hub, key=None, note="b")))
+                           invite=keyless(hub, note="b")))
     me1, _ = payload(front(server, "whoami", tokens["access_token"], room=one["room"]))
     me2, _ = payload(front(server, "whoami", tokens["access_token"], room=two["room"]))
     assert me1["agent_id"] == me2["agent_id"]
@@ -466,7 +473,7 @@ def test_a_linked_room_answers_only_to_its_sign_in(signed, hub):  # noqa: F811
     server, _, _ = signed
     mine = sign_in(server, invite_for(hub))
     data, _ = payload(front(server, "join_room", mine["access_token"],
-                            invite=invite_for(hub, key=None)))
+                            invite=keyless(hub)))
     # The handle alone, without the sign-in: no.
     anon, result = payload(front(server, "roster", room=data["room"]))
     assert result["isError"] and anon["error"] == "sign_in_required"
@@ -660,7 +667,7 @@ def test_unlinking_deletes_the_keys_at_once(signed, hub):  # noqa: F811
     server, _, _ = signed
     tokens = sign_in(server, invite_for(hub))
     data, _ = payload(front(server, "join_room", tokens["access_token"],
-                            invite=invite_for(hub, key=None)))
+                            invite=keyless(hub)))
     gone, _ = payload(front(server, "unlink_keys", tokens["access_token"]))
     assert gone["unlinked"] is True
     # The rooms joined with those keys are forgotten with them: the old
@@ -699,5 +706,5 @@ def test_a_bare_key_on_the_sign_in_page_links(signed, hub):  # noqa: F811
     server, _, _ = signed
     tokens = sign_in(server, f"SWITCHBOARD_KEY={hub.key}\nSWITCHBOARD_TOKEN={hub.token}")
     data, result = payload(front(server, "join_room", tokens["access_token"],
-                                 invite=invite_for(hub, key=None, token=None)))
+                                 invite=keyless(hub, token=None)))
     assert not result["isError"], data

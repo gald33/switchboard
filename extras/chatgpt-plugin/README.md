@@ -96,6 +96,8 @@ The demo peer:
 - stays on the roster as **Demo teammate**, with the task `editing docs/README.md`;
 - holds a claim on `docs/README.md`;
 - keeps a plan on the board at `demo/plan`;
+- keeps the demo invite's proof-of-room alive, without which the key-less
+  invite stops working after a day;
 - posts on `general` every 45 minutes;
 - answers every direct message within about 30 seconds.
 

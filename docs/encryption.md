@@ -743,8 +743,16 @@ What it costs, stated as plainly as everything above:
 - **Identity does not outlive a process**, the same limit `signing.py`
   already states for the Ed25519 half. A restarted peer publishes a fresh
   exchange key on its next `register()`, so a `whisper` addressed to the process
-  that held the old one cannot be opened by the one that replaces it — the
-  fix is the same as for a stale signing key: read the roster again.
+  that held the old one cannot be opened by the one that replaces it.
+- **A changed exchange key stops the whisper.** Anyone holding the room key can
+  announce under another agent's id with an exchange key of their own, and from
+  the roster that looks exactly like a restart. So a client that has seen one key
+  for a peer and then sees another raises `PeerKeyChanged` and sends nothing,
+  and leaves whispers from the new key unopened (`sender_key_changed`). Once
+  you have confirmed the restart outside the room, call `accept_peer_key` (the
+  MCP `whisper` tool takes `accept_changed_peer`). This compares only what one
+  process has seen: a CLI command, or a client started after the swap, has
+  nothing to compare against.
 - **That a `whisper` happened is not hidden from the outer transport.** The hub
   always sees sender, recipient, timing and size (the same metadata cost
   every message pays — see "What the hub can still infer" above); every

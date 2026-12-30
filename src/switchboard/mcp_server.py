@@ -40,6 +40,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 from urllib.parse import urlsplit
 
+import httpx
+
 from . import (
     __version__,
     claude_session,
@@ -63,11 +65,13 @@ from .client import (
     Client,
     Identity,
     LeaseHeld,
+    PeerKeyChanged,
     SwitchboardError,
     UnknownPeerExchangeKey,
     detect_identity,
     relay_notice,
     relay_of,
+    unproven_reason,
 )
 from .config import (
     MANAGED_HUB_TOKEN,
@@ -523,6 +527,11 @@ TOOLS: list[dict[str, Any]] = [
             "message": {**_STR, "description": "what to say, readable by them alone"},
             "type": _STR,
             "ttl": _NUM,
+            "accept_changed_peer": {"type": "boolean", "description": (
+                "send although this peer's exchange key changed (error "
+                "'peer_key_changed'). Only after the user, or the peer by some way "
+                "outside this room, has confirmed the peer restarted: somebody "
+                "holding the room key can announce as them")},
             "execution_class": _TIMING_CLASS,
             "effort": _TIMING_EFFORT,
         }, ["to", "message"]),
@@ -2129,12 +2138,14 @@ class Bridge:
             client = Client.from_invite(blob, agent_id=self.identity.agent_id)
         except InviteError as exc:
             return {"joined": False, "error": str(exc)}
+        check = client.verify()
+        if client.needs_proof:
+            client.close()
+            return {"joined": False, "error": unproven_reason(check)}
         existing = self._rooms.get(blob.workspace)
         if existing is not None:
             existing.close()
         self._rooms[blob.workspace] = client
-
-        check = client.verify()
         out = {
             "joined": True,
             # What to pass as `room` on every later call. Not a secret, and
@@ -2414,6 +2425,8 @@ class Bridge:
                     # an ordinary restart and says nothing.
                     **({"identity_changed_while_active": True}
                        if a.get("key_changed_while_live") else {}),
+                    **({"exchange_key_changed": True}
+                       if a.get("exchange_key_changed") else {}),
                     **({"relay": relay_of(a.get("meta"))}
                        if relay_of(a.get("meta")) else {}),
                 }
@@ -2661,8 +2674,11 @@ class Bridge:
     def whisper(self, to: str, message: str, type: str = WHISPER_TYPE,
                 ttl: float | None = None,
                 execution_class: str | None = None,
-                effort: str | None = None) -> dict[str, Any]:
+                effort: str | None = None,
+                accept_changed_peer: bool = False) -> dict[str, Any]:
         unread_dms = self._touch()
+        if accept_changed_peer:
+            self.client.accept_peer_key(to)
         body, forecast = self._body_with_forecast(message, execution_class, effort)
         msg = self.client.whisper(to, body, type=type, ttl=ttl)
         out = {
@@ -3235,6 +3251,15 @@ class Bridge:
             # A withheld message is invisible by definition, so the count is
             # the only place it can surface at all.
             out["missing_before"] = missing
+        if m.get("sender_key_changed"):
+            out["sender_key_changed"] = True
+            out["hint"] = (
+                "the sender now announces a different exchange key than the one seen "
+                "earlier, so this whisper was not opened with it. A restart does this, "
+                "and so does somebody announcing as them: confirm outside this room, "
+                "then whisper them with accept_changed_peer and read the inbox again, or ask "
+                "them to resend"
+            )
         return out
 
     def dispatch(self, name: str, arguments: dict[str, Any]) -> Any:
@@ -3451,6 +3476,8 @@ def _error_payload(bridge: Bridge, exc: Exception) -> dict[str, Any] | None:
     """
     if isinstance(exc, LeaseHeld):
         return {"error": "lease_held", "detail": str(exc), **exc.payload}
+    if isinstance(exc, PeerKeyChanged):
+        return {"error": "peer_key_changed", "detail": str(exc)}
     if isinstance(exc, UnknownPeerExchangeKey):
         # Before the SwitchboardError branch below, which it subclasses:
         # nothing was sent to the hub, so "hub_error" would misname what
@@ -3994,6 +4021,25 @@ class HostedBridges:
                 bridge.close()
         return entry[0], entry[1]
 
+    def prove(self, blob: str) -> str | None:
+        """Why the key in `blob` fails the invite's proof-of-room, or None.
+
+        For an invite whose key was filled in from a sign-in although it did
+        not say which. It reads the board and nothing else: the agent used
+        registers nowhere and is not kept.
+        """
+        bridge = hosted_bridge(blob, self.relay, self.hubs)
+        try:
+            bridge.client.invite = Invite.decode(blob)
+            check = bridge.client.verify()
+            return None if check.ok else unproven_reason(check)
+        except (SwitchboardError, CryptoError, httpx.HTTPError, OSError) as exc:
+            # The class only: a hub's answer can quote what it was sent.
+            return (f"the proof-of-room could not be checked ({exc.__class__.__name__}). "
+                    "Nothing was registered or written.")
+        finally:
+            bridge.close()
+
     def _evict(self) -> list[tuple[Bridge, threading.Lock]]:
         """Drop the idle, then the least recent past the cap. Caller holds
         `_lock`. The newest entry is never dropped: it is the one being used."""
@@ -4149,6 +4195,8 @@ class HostedFront:
         self.bridges = bridges
         #: Signing in, when this bridge offers it (`--store`). See bridge_links.py.
         self.oauth = oauth
+        if oauth is not None:
+            oauth.prove = lambda invite: bridges.prove(invite.encode())
         self.idle_seconds = idle_seconds
         self.max_sessions = max_sessions
         self.max_rooms = max_rooms
@@ -4504,6 +4552,10 @@ class HostedFront:
                         "This invite leaves the room's key out. Sign in to link your "
                         "Switchboard keys, and the bridge supplies it."))
                 blob = link.keyring.complete(invite).encode()
+                why = self.bridges.prove(blob) if invite.borrows_key else None
+                if why is not None:
+                    return _response(request_id, _tool_result(
+                        {"joined": False, "error": why}, is_error=True))
             bridge, lock = self.bridges.get(blob, seed)
         except InviteError as exc:
             return _response(request_id, _tool_result(

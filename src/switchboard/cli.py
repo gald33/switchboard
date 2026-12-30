@@ -50,6 +50,7 @@ from .client import (
     Client,
     Identity,
     LeaseHeld,
+    PeerKeyChanged,
     ReadOnlyRoom,
     SwitchboardError,
     UnknownPeerExchangeKey,
@@ -57,6 +58,7 @@ from .client import (
     relay_notice,
     relay_of,
     rootless_warning,
+    unproven_reason,
 )
 from .config import (
     LOCAL_SETTINGS_FILE,
@@ -2436,6 +2438,8 @@ def cmd_agents(args: argparse.Namespace) -> int:
         marker = fmt.red(" !") if a.get("key_changed_while_live") else ""
         if marker:
             swapped.append(a["agent_id"])
+        if a.get("exchange_key_changed"):
+            marker += fmt.red(" (exchange key changed)")
         if relay_of(a.get("meta")):
             relayed.append(a)
             marker += fmt.yellow(" (relayed)")
@@ -5735,6 +5739,7 @@ def cmd_join(args: argparse.Namespace) -> int:
             room, agent_id=f"join-probe-{secrets.token_hex(4)}"
         ) as peer:
             check = peer.verify()
+            unproven = peer.needs_proof
     except (SwitchboardError, OSError, CryptoError) as exc:
         if args.json:
             _print_json({
@@ -5748,6 +5753,15 @@ def cmd_join(args: argparse.Namespace) -> int:
             "here and the hub\ndisagrees. Nothing has been changed locally.",
             file=sys.stderr,
         )
+        return EXIT_ERROR
+
+    if unproven:
+        why = unproven_reason(check)
+        if args.json:
+            _print_json({"url": room.url, "workspace": room.workspace, "encrypted": False,
+                         "note": room.note, "verdict": check.verdict, "ok": False,
+                         "detail": why})
+        print(f"\n{fmt.red('not joined')}: {why}", file=sys.stderr)
         return EXIT_ERROR
 
     # Reached the hub: worth remembering whatever the verdict, since a room
@@ -6122,7 +6136,7 @@ def _transient(exc: BaseException) -> bool:
     """
     if isinstance(exc, (httpx.HTTPError, OSError)):
         return True
-    if isinstance(exc, (LeaseHeld, ReadOnlyRoom, UnknownPeerExchangeKey)):
+    if isinstance(exc, (LeaseHeld, PeerKeyChanged, ReadOnlyRoom, UnknownPeerExchangeKey)):
         return False
     if isinstance(exc, SwitchboardError):
         status = getattr(exc, "status", None)

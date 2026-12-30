@@ -104,7 +104,12 @@ receiver looks up `SWITCHBOARD_KEY_<ID>` and is *refused*, with the variable
 named, when it does not hold it. Without the id, "you already hold this" is
 only unambiguous for somebody keeping one key in the unnamed
 `SWITCHBOARD_KEY`; anyone holding several would seal with whichever was
-exported and land in the right workspace on the wrong key. A field it carries **outranks** the environment, which is a
+exported and land in the right workspace on the wrong key. An invite that
+leaves the key out and names none (or names only `default`) is a guess until it
+is checked, so `Client.from_invite`, the MCP `join_room` and `switchboard join`
+use the key held only if it passes the invite's proof-of-room, and refuse
+before registering or writing otherwise. The proof lasts 24 hours. `--invite`
+on other CLI commands and `SWITCHBOARD_INVITE` do not check it. A field it carries **outranks** the environment, which is a
 safety property rather than a convenience: nearly every agent has a key
 exported, and an invite that lost to it would land the agent in the right
 workspace on the wrong key. Registered, on a roster, reading nothing. A flag
