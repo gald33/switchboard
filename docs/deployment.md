@@ -432,3 +432,76 @@ falling back to one. Don't hand-edit the mode into
 `docker-compose.yml` itself — that file is meant to stay identical to
 `origin/main` so an automated pull never has local changes to stomp on or
 conflict with.
+
+## Limiting what the runner runs
+
+`deploy/runner-job-started.sh` is a job-started hook for the self-hosted
+runner. It is meant to let a job go ahead only for a push to `main`, or a
+manual run on `main`, of this repository, and otherwise to stop the job.
+
+**It is untested on a real runner, and it does nothing until installed.** Do
+not count it as protection until the check below passes.
+
+Install it while the runner is idle:
+
+```bash
+sudo install -D -o root -g root -m 0755 deploy/runner-job-started.sh \
+  /usr/local/lib/switchboard-runner/job-started.sh
+cd /opt/switchboard-runner   # the runner's own directory
+printf '\n%s\n' 'ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/switchboard-runner/job-started.sh' >> .env
+sudo ./svc.sh stop && sudo ./svc.sh start
+```
+
+Then check it. On a throwaway branch named `runner-check`, add these files and
+push:
+
+```yaml
+# .github/workflows/runner-check.yml
+on: {push: {branches: [runner-check]}}
+env:
+  BASH_ENV: '$(echo HOOK-ENV-LEAK >&2)'
+jobs:
+  plain:
+    runs-on: [self-hosted, linux, x64, switchboard]
+    env:
+      BASH_ENV: '$(echo HOOK-ENV-LEAK >&2)'
+    steps:
+      - uses: gald33/switchboard/.github/actions/runner-check@runner-check
+      - if: always()
+        run: echo MUST-NOT-APPEAR
+  containers:
+    runs-on: [self-hosted, linux, x64, switchboard]
+    container: alpine:3
+    services:
+      probe: {image: 'redis:7-alpine'}
+    steps:
+      - if: always()
+        run: echo MUST-NOT-APPEAR
+```
+
+```yaml
+# .github/actions/runner-check/action.yml
+name: runner check
+description: must never run
+runs: {using: node20, pre: pre.js, main: main.js}
+```
+
+```js
+// .github/actions/runner-check/pre.js
+console.log("MUST-NOT-APPEAR");
+```
+
+```js
+// .github/actions/runner-check/main.js
+console.log("MUST-NOT-APPEAR");
+```
+
+It passes only if both jobs show "Refused", no step or action prints
+`MUST-NOT-APPEAR`, `HOOK-ENV-LEAK` does not appear under "Set up runner", and
+no container was started on the host. Anything else means the hook does not
+protect the runner: remove it from `.env` and do not rely on it. A refused job
+shows as failed, possibly with a note that the runner was lost. Delete the
+branch afterwards.
+
+It does not cover what is already on `main`, a host that is already
+compromised, or other runners on the same host.
