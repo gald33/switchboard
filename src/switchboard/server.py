@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import json
 import time
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Callable, Sequence
 
@@ -63,6 +64,15 @@ from .store import (
 #: exact class of drift bug (two independently-maintained copies of one value)
 #: more than once already.
 API_VERSION = __version__
+
+#: The largest request body the hub accepts, counted in bytes as received, so
+#: after sealing and JSON escaping. Non-ASCII text can grow more than fivefold
+#: on the way to the wire, and this leaves room for that on the largest tool
+#: call the bridge accepts.
+MAX_BODY_BYTES = 32 * 1024 * 1024
+#: The same for a blackboard write, which is larger because a session handoff
+#: puts a whole compressed transcript on the board as one value.
+MAX_BOARD_BODY_BYTES = 64 * 1024 * 1024
 
 
 def iso(ts: float | None) -> str | None:
@@ -241,6 +251,65 @@ def _expected_back(back_in: float | None, now: float) -> float | None:
         return None
     return now + min(back_in, MAX_AWAY_SECONDS)
 
+
+
+# --- request size -----------------------------------------------------------
+
+
+class _BodyLimit:
+    """Answer 413 to an over-large request body before any handler sees it.
+
+    The bytes are counted as they arrive, because a chunked request declares no
+    length and a declared one is only a claim. A declared length already over
+    the limit is refused without reading anything.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        # `PUT /board` is the only PUT the hub serves. Told apart by method,
+        # which a path prefix added by a proxy does not change.
+        limit = MAX_BOARD_BODY_BYTES if scope["method"] == "PUT" else MAX_BODY_BYTES
+        refusal = JSONResponse(
+            status_code=413,
+            content={
+                "error": "too_large",
+                "detail": f"request body is over the {limit}-byte limit",
+                "limit": limit,
+            },
+        )
+        declared = dict(scope["headers"]).get(b"content-length", b"")
+        if declared.isdigit() and int(declared) > limit:
+            await refusal(scope, receive, send)
+            return
+        # One buffer, not a list of messages: each message kept would cost far
+        # more than its bytes when the chunks are small.
+        body = bytearray()
+        more = True
+        interrupted: list[Any] = []
+        while more:
+            message = await receive()
+            if message["type"] != "http.request":
+                interrupted.append(message)
+                break
+            body += message.get("body", b"")
+            if len(body) > limit:
+                await refusal(scope, receive, send)
+                return
+            more = message.get("more_body", False)
+        pending = deque(
+            [{"type": "http.request", "body": bytes(body), "more_body": more}, *interrupted]
+        )
+        del body
+
+        async def replay() -> Any:
+            return pending.popleft() if pending else await receive()
+
+        await self.app(scope, replay, send)
 
 
 # --- app --------------------------------------------------------------------
@@ -431,6 +500,10 @@ def create_app(
         description="An ephemeral orchestration hub for AI coding agents.",
         lifespan=lifespan,
     )
+
+    # Added first, so it sits innermost: a 413 still carries CORS headers, and
+    # a request the hub is shedding is turned away without its body being read.
+    app.add_middleware(_BodyLimit)
 
     if config.cors_origins:
         # Off unless asked for. A browser refuses a cross-origin read before
