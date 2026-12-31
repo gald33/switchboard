@@ -138,7 +138,7 @@ MANAGED_HUB_URL = "https://switchboard.lucille-ai.com"
 #:
 #: Lives here rather than in cli.py because the MCP bridge builds its client
 #: straight from `from_env` and never imports the CLI. `ci.yml` and
-#: `deploy.yml` sed it out of *this file*; tests/test_workflow_token.py pins
+#: `deploy/host_deploy.py` read it out of *this file*; tests/test_workflow_token.py pins
 #: that extraction, so reformatting this line breaks a build rather than a hub.
 MANAGED_HUB_TOKEN = "sb_public_lucille"  # noqa: S105 - published on purpose
 

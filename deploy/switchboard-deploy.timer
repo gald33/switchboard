@@ -1,0 +1,9 @@
+[Unit]
+Description=Look for something new to deploy
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target

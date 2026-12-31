@@ -1,0 +1,14 @@
+[Unit]
+Description=Deploy switchboard from main
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@DIR@
+ExecStart=/usr/bin/python3 @DIR@/deploy/host_deploy.py
+TimeoutStartSec=30min
+# Only the script is signalled, and it is given time to roll back.
+KillMode=mixed
+TimeoutStopSec=10min
