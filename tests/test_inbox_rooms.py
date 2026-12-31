@@ -665,3 +665,27 @@ def test_the_client_asks_a_busy_hub_again(hub, monkeypatch, refusals):
     else:
         client.inbox_rooms([{"workspace": WS}])
         assert len(seen) == 2
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_busy_retries_can_be_turned_off(hub, use_async):
+    client = hub.async_client("alice") if use_async else hub.client("alice")
+    seen: list = []
+
+    def busy_hub(request):
+        seen.append(request)
+        return httpx.Response(429, json={
+            "error": "busy", "work_class": "many_rooms", "retry_after": 0})
+
+    kind = httpx.AsyncClient if use_async else httpx.Client
+    client._http = kind(transport=httpx.MockTransport(busy_hub), base_url="http://hub")
+
+    async def ask_async():
+        await client.inbox_rooms([{"workspace": WS}], busy_retries=0)
+
+    with pytest.raises(SwitchboardError) as raised:
+        if use_async:
+            asyncio.run(ask_async())
+        else:
+            client.inbox_rooms([{"workspace": WS}], busy_retries=0)
+    assert raised.value.status == 429 and len(seen) == 1

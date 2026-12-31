@@ -88,10 +88,12 @@ class ManyRoomsUnsupported(SwitchboardError):
 _ROOMS_BUSY_RETRIES = 3
 
 
-def _rooms_busy_delay(exc: SwitchboardError, attempt: int) -> float | None:
+def _rooms_busy_delay(
+    exc: SwitchboardError, attempt: int, retries: int
+) -> float | None:
     """How long to wait before asking again, or None to give the error up."""
     payload = exc.payload if isinstance(exc.payload, dict) else {}
-    if exc.status != 429 or attempt >= _ROOMS_BUSY_RETRIES:
+    if exc.status != 429 or attempt >= retries:
         return None
     if payload.get("work_class") != "many_rooms":
         return None
@@ -1874,7 +1876,8 @@ class Client(_Base):
         return self._recover_stashed() + fresh
 
     def inbox_rooms(self, rooms: Sequence[dict[str, Any]], *, wait: float = 0.0,
-                    limit: int = 100) -> list[dict[str, Any]]:
+                    limit: int = 100,
+                    busy_retries: int = _ROOMS_BUSY_RETRIES) -> list[dict[str, Any]]:
         """Peek at several rooms in one call, waiting until any has a message.
 
         Each room is a dict: `workspace` (required), and optionally `key`
@@ -1894,8 +1897,9 @@ class Client(_Base):
         one room per call works on every hub. See `docs/api.md` for what
         naming rooms together tells the hub.
 
-        A hub too busy to read says so with a 429; this asks again a few times,
-        then raises it.
+        A hub too busy to read says so with a 429; this asks again up to
+        `busy_retries` times, then raises it. With 0 it raises the first one,
+        for a caller that would rather decide for itself when to come back.
         """
         wire, openers = self._rooms_request(rooms)
         attempt = 0
@@ -1912,7 +1916,7 @@ class Client(_Base):
                         "this hub cannot read several rooms in one call",
                         status=exc.status, payload=exc.payload,
                     ) from exc
-                delay = _rooms_busy_delay(exc, attempt)
+                delay = _rooms_busy_delay(exc, attempt, busy_retries)
                 if delay is None:
                     raise
                 attempt += 1
@@ -2235,8 +2239,10 @@ class AsyncClient(_Base):
         result = await self._call("GET", "/inbox", cipher=cipher, params=params)
         return self._open_whispers(result["messages"])
 
-    async def inbox_rooms(self, rooms: Sequence[dict[str, Any]], *, wait: float = 0.0,
-                          limit: int = 100) -> list[dict[str, Any]]:
+    async def inbox_rooms(
+        self, rooms: Sequence[dict[str, Any]], *, wait: float = 0.0,
+        limit: int = 100, busy_retries: int = _ROOMS_BUSY_RETRIES,
+    ) -> list[dict[str, Any]]:
         """See `Client.inbox_rooms`."""
         wire, openers = self._rooms_request(rooms)
         attempt = 0
@@ -2253,7 +2259,7 @@ class AsyncClient(_Base):
                         "this hub cannot read several rooms in one call",
                         status=exc.status, payload=exc.payload,
                     ) from exc
-                delay = _rooms_busy_delay(exc, attempt)
+                delay = _rooms_busy_delay(exc, attempt, busy_retries)
                 if delay is None:
                     raise
                 attempt += 1

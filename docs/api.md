@@ -256,7 +256,8 @@ would take the call past its channel budget answers `too_many_channels`.
 The hub reads for two of these calls at a time and queues the rest, so the call
 suits a few callers with many rooms each, not many callers. A call that gets no
 turn within 5 seconds answers `429` (`work_class` is `many_rooms`) with
-`retry_after`; the Python client asks again three times. Time queued counts
+`retry_after`; the Python client asks again three times, or as often as
+`busy_retries` says (`busy_retries=0` raises the first one). Time queued counts
 against `wait`.
 
 The byte budget is shared: the room given the fewest bytes is served next, and
