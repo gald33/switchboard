@@ -1,0 +1,47 @@
+id: data-transfer-streams-and-files
+title: Pass data between participants, as resumable streams and as stored files
+status: deferred
+arc: hub-boundary
+blocked_on:
+- abuse-control-after-authorization
+defer_reason: |
+  The direction is decided; nothing is to be built yet. Both kinds of transfer
+  spend bandwidth or storage, so they wait on the limits and priority order in
+  the item this one is blocked on.
+
+  Un-defer when that exists and there is a concrete case of two participants
+  that need to pass data.
+related_to:
+- key: board-ttl-ceiling
+  note: 'How long a stored file may live is the same kind of ceiling that item
+    argues about for board values. Read it before picking storage terms.'
+refs:
+- 'https://github.com/gald33/switchboard/issues/72'
+evidence: |
+  Raised by the operator on 2026-12-29: participants need to pass content to
+  each other. Messages and board values are sealed JSON that expires; no file or
+  stream transfer was found in `src/switchboard` at 70d8355.
+
+  **Decided by the operator:**
+
+  * Streams pass through the hub without being stored, and can resume.
+  * Files are stored.
+  * Both spend from the same priority order as the rest of the hub.
+
+  **Proposed, not decided:**
+
+  * The sender encrypts in pieces, so the hub sees ciphertext and sizes only.
+  * A stream needs both ends online. Resume sends only what has not arrived,
+    from the sender's copy.
+  * Streams are re-ranked for every chunk, so a low bid slows and is not cut off.
+  * A file is stored for a fixed term. Longer terms and renewals compete with
+    new uploads, and nothing is removed before its term ends.
+  * First version: one file or stream from one participant to one other.
+  * A participant that reaches the hub only through the hosted bridge cannot
+    receive data without the bridge decrypting it, which shows it to the bridge
+    operator. Not solved here.
+
+  **How we will know it works:** a file larger than a message passes between two
+  participants both ways (streamed, and stored then fetched later), an
+  interrupted stream resumes without resending what arrived, and the hub never
+  holds plaintext.

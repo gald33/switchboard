@@ -95,6 +95,7 @@ Claim before starting: `roadmap claim <key>`
   - ↔ related: **`presence-ttl-is-not-one-size`** — Same gap, found the same way: a capability every other surface had, missing from MCP, where the agent that needs it cannot reach it. The MCP half is done; what remains here is the question of the default.
   - ↔ related: **`unread-dms-not-shown-outside-mcp`** — The mirror image: there, MCP is the surface that tells you something the others do not. Together they are one question — what is a surface obliged to offer? — and the two items are cheap to do as one change.
 - `later` **`board-ttl-ceiling`** — Decide whether a board value has earned seven times a lease's lifetime
+  - ↔ related: **`data-transfer-streams-and-files`** — How long a stored file may live is the same kind of ceiling that item argues about for board values. Read it before picking storage terms.
   - ↔ related: **`ttl-clamped-silently`** — Adjacent, and explicitly NOT the same question — do not conflate them or fix one believing it settles the other. That item argues about what the ceilings should be; this one says that whatever they are, hitting one must not look like success. Landing new ceilings without this leaves the silence intact at a different number.
 - `later` **`publish-hub-container-image`** — Publish the hub image, so running a hub is not a clone and a build
 
@@ -119,7 +120,8 @@ _Nothing claimed._
 
 ## ⛔ Blocked
 
-_Nothing blocked._
+- **`data-transfer-streams-and-files`** — Pass data between participants, as resumable streams and as stored files  
+  waiting on `abuse-control-after-authorization`
 
 ## Dependency graph
 
@@ -142,6 +144,7 @@ graph TD
   clients_that_cannot_post["Decide what a client that cannot hold a secret or issue arbitrary HTTP gets"]:::ready
   connect_failure_message["✓ Name the URL a failed connection actually tried, and where its token came from"]:::done
   cross_key_rendezvous["Two agents that share no key have no room to meet in, and a human had to carry the coordinates"]:::ready
+  data_transfer_streams_and_files["Pass data between participants, as resumable streams and as stored files"]:::blocked
   discovery_is_uneven_and_delivery_is_unknowable["Three routes to an agent the roster does not show, one works per machine, and no send says whether it arrived"]:::ready
   every_silent_failure_looks_like_a_quiet_room["Seven distinct coordination failures all present as an empty room, so none of them can be searched for"]:::ready
   first_contact_needs_a_key_it_cannot_have["✓ The primitive the help table names for meeting a stranger is the one primitive that cannot meet a stranger"]:::done
@@ -173,6 +176,7 @@ graph TD
   unread_dms_not_shown_outside_mcp["Only MCP tells an agent something is waiting; CLI and library never do"]:::ready
   web_page_tests_fail_under_load["Two web-page tests fail on a loaded full run and pass on every rerun"]:::ready
   write_parity_across_surfaces["The three surfaces do not offer the same writes, and MCP is the thin one"]:::ready
+  abuse_control_after_authorization --> data_transfer_streams_and_files
   a_drain_that_retries_forever_never_escalates -.- discovery_is_uneven_and_delivery_is_unknowable
   a_drain_that_retries_forever_never_escalates -.- standing_checks_that_nothing_runs
   a_lobby_derived_from_the_key -.- cross_key_rendezvous
@@ -184,6 +188,7 @@ graph TD
   an_empty_invite_is_not_no_invite -.- every_silent_failure_looks_like_a_quiet_room
   automatic_session_checkpoints -.- cross_key_rendezvous
   automatic_session_checkpoints -.- selective_wake_for_the_listener
+  board_ttl_ceiling -.- data_transfer_streams_and_files
   board_ttl_ceiling -.- ttl_clamped_silently
   capsule_sealed_out_of_the_workspace -.- first_contact_needs_a_key_it_cannot_have
   capsule_sealed_out_of_the_workspace -.- fork_a_session_on_the_machine_it_is_on
@@ -364,6 +369,7 @@ graph TD
 - **status:** deferred
 - **arc:** hub-boundary
 - **deferred:** A design record rather than startable work, and #72 says so itself: "Nothing here blocks #61; it is what the answer looks like afterwards." Three of its four steps are also not this repository's to build. Edge rate limiting by address belongs at Cloudflare or equivalent; premium tokens are a managed-hub billing concern; proof of work is explicitly "under load only", and there is no load. Only per-room limits are buildable here today, and nothing has yet been abused. Un-defer this on evidence, not on a schedule: a room whose quota someone actually burns, or a managed deployment that needs billing attribution. Filing it now so the reasoning is not rediscovered from scratch when that happens.
+- **blocks:** `data-transfer-streams-and-files`
 - **related to** (not a dependency — both are startable):
   - `ci-workspace-is-public` — The worked example of this item's new exposure — a room whose identifier is known can have its quota burned specifically. Read that one first: it is the concrete instance, this is the general policy, and fixing the instance does not discharge the policy.
 - **refs:**
@@ -402,6 +408,23 @@ graph TD
 > penalizes* — PoW spreads cheaply across a botnet and expensively across one
 > honest laptop or CI runner, so it raises the price of a concentrated attack while
 > mildly taxing the clients least able to pay.
+>
+> **Priority order, decided by the operator on 2026-12-29** (not built). An
+> auction here means serving the highest bid first; no price is set, the queue
+> sets it.
+>
+> * Order is premium (credit), then proof of work, then free. It is strict: no
+>   amount of proof of work outranks premium.
+> * Within a level, rank by bid divided by the resources the request uses
+>   (bandwidth, open connections, processing, storage over time).
+> * With no contention everyone is served, including a zero bid.
+> * Storage is held over time, so free storage is short-lived.
+>
+> Open: whether to reserve a small slice of capacity for proof-of-work and free
+> users. Without one, sustained premium demand starves them completely.
+>
+> Proposed, not decided: limits and metering come before ranking, and payment
+> stays in the managed deployment rather than the open-source hub.
 
 </details>
 
@@ -561,6 +584,7 @@ graph TD
 - **arc:** ttl-ceilings
 - **priority:** later
 - **related to** (not a dependency — both are startable):
+  - `data-transfer-streams-and-files` — How long a stored file may live is the same kind of ceiling that item argues about for board values. Read it before picking storage terms.
   - `ttl-clamped-silently` — Adjacent, and explicitly NOT the same question — do not conflate them or fix one believing it settles the other. That item argues about what the ceilings should be; this one says that whatever they are, hitting one must not look like success. Landing new ceilings without this leaves the silence intact at a different number.
 - **refs:**
   - `https://github.com/gald33/switchboard/issues/85`
@@ -913,6 +937,50 @@ graph TD
 > maintainers by reading the repository and running two commands, and the
 > island's `ENTER.md` is one instance of a documented convention rather than
 > an invention of its own.
+
+</details>
+
+### `data-transfer-streams-and-files`
+
+- **title:** Pass data between participants, as resumable streams and as stored files
+- **status:** blocked
+- **arc:** hub-boundary
+- **blocked on:** `abuse-control-after-authorization`
+- **deferred:** The direction is decided; nothing is to be built yet. Both kinds of transfer spend bandwidth or storage, so they wait on the limits and priority order in the item this one is blocked on. Un-defer when that exists and there is a concrete case of two participants that need to pass data.
+- **related to** (not a dependency — both are startable):
+  - `board-ttl-ceiling` — How long a stored file may live is the same kind of ceiling that item argues about for board values. Read it before picking storage terms.
+- **refs:**
+  - `https://github.com/gald33/switchboard/issues/72`
+
+<details><summary>evidence</summary>
+
+> Raised by the operator on 2026-12-29: participants need to pass content to
+> each other. Messages and board values are sealed JSON that expires; no file or
+> stream transfer was found in `src/switchboard` at 70d8355.
+>
+> **Decided by the operator:**
+>
+> * Streams pass through the hub without being stored, and can resume.
+> * Files are stored.
+> * Both spend from the same priority order as the rest of the hub.
+>
+> **Proposed, not decided:**
+>
+> * The sender encrypts in pieces, so the hub sees ciphertext and sizes only.
+> * A stream needs both ends online. Resume sends only what has not arrived,
+>   from the sender's copy.
+> * Streams are re-ranked for every chunk, so a low bid slows and is not cut off.
+> * A file is stored for a fixed term. Longer terms and renewals compete with
+>   new uploads, and nothing is removed before its term ends.
+> * First version: one file or stream from one participant to one other.
+> * A participant that reaches the hub only through the hosted bridge cannot
+>   receive data without the bridge decrypting it, which shows it to the bridge
+>   operator. Not solved here.
+>
+> **How we will know it works:** a file larger than a message passes between two
+> participants both ways (streamed, and stored then fetched later), an
+> interrupted stream resumes without resending what arrived, and the hub never
+> holds plaintext.
 
 </details>
 

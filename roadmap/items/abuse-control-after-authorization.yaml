@@ -56,3 +56,20 @@ evidence: |
   penalizes* — PoW spreads cheaply across a botnet and expensively across one
   honest laptop or CI runner, so it raises the price of a concentrated attack while
   mildly taxing the clients least able to pay.
+
+  **Priority order, decided by the operator on 2026-12-29** (not built). An
+  auction here means serving the highest bid first; no price is set, the queue
+  sets it.
+
+  * Order is premium (credit), then proof of work, then free. It is strict: no
+    amount of proof of work outranks premium.
+  * Within a level, rank by bid divided by the resources the request uses
+    (bandwidth, open connections, processing, storage over time).
+  * With no contention everyone is served, including a zero bid.
+  * Storage is held over time, so free storage is short-lived.
+
+  Open: whether to reserve a small slice of capacity for proof-of-work and free
+  users. Without one, sustained premium demand starves them completely.
+
+  Proposed, not decided: limits and metering come before ranking, and payment
+  stays in the managed deployment rather than the open-source hub.

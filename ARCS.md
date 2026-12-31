@@ -41,7 +41,7 @@ issue — read off a line in the README rather than reported by anyone.
 
 ### 🟠 What protects a room once the hub stops authorizing anyone
 
-`hub-boundary` · 11 item(s), 6 startable
+`hub-boundary` · 12 item(s), 6 startable
 
 `https://github.com/gald33/switchboard/issues/61` · `https://github.com/gald33/switchboard/issues/73` · `docs/model.md` · `docs/encryption.md`
 
@@ -73,6 +73,7 @@ under pressure.
 | `capsule-sealed-out-of-the-workspace` | done | next |
 | `seal-agent-meta` | ready | next |
 | `abuse-control-after-authorization` | deferred | — |
+| `data-transfer-streams-and-files` | blocked | — |
 | `hub-origin-reachable-bypassing-the-edge` | ready | — |
 | `provisioned-token-is-stale-and-nothing-says-so` | ready | — |
 | `read-only-rooms` | done | — |
