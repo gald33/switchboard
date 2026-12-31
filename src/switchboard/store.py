@@ -800,6 +800,58 @@ class Store:
         out.sort(key=lambda m: m.seq)
         return out
 
+    def seqs_after(
+        self,
+        *,
+        workspace: str,
+        channels: Sequence[str],
+        agent_id: str | None = None,
+        since: int | None = None,
+        limit: int = 100,
+        now: float | None = None,
+    ) -> list[int]:
+        """The oldest `limit` unread sequence numbers across `channels` together.
+
+        What `read` would return for a peek, except that `limit` counts across
+        all the channels rather than per channel, so the answer has no gaps and
+        its last number is safe to read on from. Changes nothing, takes no
+        write lock, and fetches no bodies: `message` does that one at a time,
+        so a caller with a size budget never holds more than it will send.
+        """
+        now = time.time() if now is None else now
+        found: list[int] = []
+        with self._conn() as conn:
+            for channel in channels:
+                start = since
+                if start is None:
+                    start = 0
+                    if agent_id:
+                        row = conn.execute(
+                            "SELECT last_seq FROM cursors WHERE workspace=? AND "
+                            "agent_id=? AND channel=? AND expires_at > ?",
+                            (workspace, agent_id, channel, now),
+                        ).fetchone()
+                        start = row["last_seq"] if row else 0
+                sql = (
+                    "SELECT seq FROM messages WHERE workspace=? AND channel=? "
+                    "AND seq > ? AND expires_at > ?"
+                )
+                args: list[Any] = [workspace, channel, start, now]
+                if agent_id:
+                    sql += " AND sender != ?"
+                    args.append(agent_id)
+                sql += " ORDER BY seq LIMIT ?"
+                args.append(limit)
+                found.extend(row["seq"] for row in conn.execute(sql, args).fetchall())
+        found.sort()
+        return found[:limit]
+
+    def message(self, seq: int) -> Message | None:
+        """One message by sequence number, or None if it has since been removed."""
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM messages WHERE seq=?", (seq,)).fetchone()
+        return _message(row) if row else None
+
     def count_unread(self, *, workspace: str, channel: str, agent_id: str,
                       now: float | None = None) -> int:
         """How many unread messages sit in one channel for one agent.

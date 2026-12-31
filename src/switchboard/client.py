@@ -80,6 +80,29 @@ class ReadOnlyRoom(SwitchboardError):
     """
 
 
+class ManyRoomsUnsupported(SwitchboardError):
+    """The hub has no `POST /inbox/rooms`: read one room per call with `inbox`."""
+
+
+#: How often `inbox_rooms` asks again of a hub too busy to read for it.
+_ROOMS_BUSY_RETRIES = 3
+
+
+def _rooms_busy_delay(
+    exc: SwitchboardError, attempt: int, retries: int
+) -> float | None:
+    """How long to wait before asking again, or None to give the error up."""
+    payload = exc.payload if isinstance(exc.payload, dict) else {}
+    if exc.status != 429 or attempt >= retries:
+        return None
+    if payload.get("work_class") != "many_rooms":
+        return None
+    try:
+        return min(max(float(payload.get("retry_after", 1)), 0.0), 30.0)
+    except (TypeError, ValueError):
+        return None
+
+
 class UnknownPeerExchangeKey(SwitchboardError):
     """`whisper()` was called for a peer whose exchange key this client has not
     seen yet.
@@ -748,6 +771,7 @@ class _Base:
         local = agent_id or self.config.agent_id or f"agent-{uuid.uuid4().hex[:12]}"
 
         key = key if key is not None else self.config.key
+        self._key = key
         self.cipher = WorkspaceCipher.from_key(key, self.workspace) if key else None
         #: Write keys by the workspace each one names, for `_sign`. The
         #: ambient room's goes in here at construction; a `custom_scope` that
@@ -1184,6 +1208,81 @@ class _Base:
             )
         return key
 
+    def _rooms_request(
+        self, asked: Sequence[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[tuple[str, WorkspaceCipher | None]]]:
+        """The wire form of `inbox_rooms`'s rooms, and what opens each answer."""
+        wire, openers = [], []
+        for room in asked:
+            workspace = room.get("workspace")
+            if not workspace:
+                raise TypeError("each room requires a non-empty 'workspace'")
+            key = room["key"] if "key" in room else self._key
+            cipher = WorkspaceCipher.from_key(key, workspace) if key else None
+            alias = room.get("agent_id") or self.local_agent_id
+            entry: dict[str, Any] = {
+                "workspace": workspace,
+                "agent_id": cipher.blind(alias, "agent") if cipher else alias,
+            }
+            if room.get("channels"):
+                entry["channels"] = [
+                    self._blind_channel(c, cipher) for c in room["channels"]
+                ]
+            if room.get("since") is not None:
+                entry["since"] = room["since"]
+            wire.append(entry)
+            openers.append((workspace, cipher))
+        return wire, openers
+
+    def _rooms_answer(
+        self, results: list[dict[str, Any]],
+        openers: list[tuple[str, WorkspaceCipher | None]],
+    ) -> tuple[list[dict[str, Any]], list[tuple[str, Any, list[dict[str, Any]]]]]:
+        """Open each room with its own key.
+
+        A message the key cannot open is marked `unreadable` and the rest are
+        read: nothing here may cost the caller the messages around it. Also
+        returns, per room, the whispers that need that room's roster.
+        """
+        out, unopened = [], []
+        for result, (workspace, cipher) in zip(results, openers, strict=True):
+            if "error" not in result:
+                self._open_response(result, cipher, frozenset({"messages"}))
+                # Nothing is consumed by a peek, so nothing is stashed.
+                opened = [m for m in result["messages"] if not m.get("unreadable")]
+                self._open_whispers(opened, stash=False)
+                whispers = [m for m in opened if m.get("unreadable")]
+                if whispers and self.signing is not None:
+                    unopened.append((workspace, cipher, whispers))
+                if workspace == self.workspace:
+                    self._note_unread(result)
+            out.append({**result, "workspace": workspace})
+        return out, unopened
+
+    def _open_with_roster(
+        self, whispers: list[dict[str, Any]], cipher: WorkspaceCipher | None,
+        agents: list[dict[str, Any]],
+    ) -> None:
+        """Open `whispers` with the exchange keys on their own room's roster.
+
+        The keys are used here and not kept: the client's caches belong to its
+        own room, and an agent id in another room may name somebody else.
+        """
+        keys: dict[str, str] = {}
+        for agent in agents:
+            key = agent.get("exchange_key")
+            if key and cipher is not None:
+                try:
+                    key = cipher.unseal_text(
+                        key, _OPEN_RESPONSE["agents"]["exchange_key"])
+                except DecryptionError:
+                    continue
+            if isinstance(key, str):
+                keys[agent.get("agent_id", "")] = key
+        for message in whispers:
+            if self._try_open_whisper(message, keys):
+                del message["unreadable"]
+
     def _note_unread(self, result: dict[str, Any]) -> dict[str, Any]:
         """Remember any `unread_dms` the hub volunteered, and pass it through.
 
@@ -1214,7 +1313,8 @@ class _Base:
             context=WHISPER_CONTEXT,
         )
 
-    def _open_whispers(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _open_whispers(self, messages: list[dict[str, Any]],
+                       *, stash: bool = True) -> list[dict[str, Any]]:
         """Auto-open every whisper-typed message this client currently can.
 
         Both `"whisper"` and `"ask"` count: `ask` is what 0.11.0 sent, and a
@@ -1240,7 +1340,8 @@ class _Base:
             )
             if peer_key is None:
                 message["unreadable"] = True
-                self._stash_unopened(message)
+                if stash:
+                    self._stash_unopened(message)
                 continue
             try:
                 message["body"] = unseal_from_peer(
@@ -1252,7 +1353,8 @@ class _Base:
                 # answering. Unopened, not an error — and stashed, like any
                 # other message this process could not read.
                 message["unreadable"] = True
-                self._stash_unopened(message)
+                if stash:
+                    self._stash_unopened(message)
         return messages
 
     def _stash_unopened(self, message: dict[str, Any]) -> None:
@@ -1261,11 +1363,12 @@ class _Base:
             return
         self._stash.put(self.workspace, self.agent_id, message)
 
-    def _try_open_whisper(self, message: dict[str, Any]) -> bool:
-        """Open one stashed whisper with the keys known now. Never raises."""
+    def _try_open_whisper(self, message: dict[str, Any],
+                          keys: dict[str, str] | None = None) -> bool:
+        """Open one whisper with the keys known now, or `keys`. Never raises."""
         sender = message.get("from")
         peer_key = (
-            self._peer_exchange_keys.get(sender)
+            (self._peer_exchange_keys if keys is None else keys).get(sender)
             if self.signing is not None and sender else None
         )
         if peer_key is None:
@@ -1772,6 +1875,64 @@ class Client(_Base):
         # reader that stops at the newest thing would miss it twice.
         return self._recover_stashed() + fresh
 
+    def inbox_rooms(self, rooms: Sequence[dict[str, Any]], *, wait: float = 0.0,
+                    limit: int = 100,
+                    busy_retries: int = _ROOMS_BUSY_RETRIES) -> list[dict[str, Any]]:
+        """Peek at several rooms in one call, waiting until any has a message.
+
+        Each room is a dict: `workspace` (required), and optionally `key`
+        (default: this client's; None for an unencrypted room), `agent_id`
+        (your local name in it; default: this client's), `channels` (default:
+        your direct messages and what you registered there) and `since`.
+
+        Returns one dict per room, in order, each with `workspace` and either
+        `error` or `messages`, `more` (read again from `next_since` now) and
+        `next_since`. A message this key cannot open is `unreadable` in place. A
+        whisper that does not open has that room's roster read for it.
+        `oversized` means the next message is too big for this
+        call: read that room with `inbox(since=...)`. No cursor moves. At most
+        `config.MAX_ROOMS_PER_CALL` rooms, and `limit` messages per room.
+
+        Raises `ManyRoomsUnsupported` on a hub without the call; `inbox` with
+        one room per call works on every hub. See `docs/api.md` for what
+        naming rooms together tells the hub.
+
+        A hub too busy to read says so with a 429; this asks again up to
+        `busy_retries` times, then raises it. With 0 it raises the first one,
+        for a caller that would rather decide for itself when to come back.
+        """
+        wire, openers = self._rooms_request(rooms)
+        attempt = 0
+        while True:
+            try:
+                # Sealed and blinded per room above, and opened per room below.
+                result = self._call(
+                    "POST", "/inbox/rooms", cipher=None,
+                    json={"rooms": wire, "wait": wait, "limit": limit})
+                break
+            except SwitchboardError as exc:
+                if exc.status in (404, 405):
+                    raise ManyRoomsUnsupported(
+                        "this hub cannot read several rooms in one call",
+                        status=exc.status, payload=exc.payload,
+                    ) from exc
+                delay = _rooms_busy_delay(exc, attempt, busy_retries)
+                if delay is None:
+                    raise
+                attempt += 1
+                time.sleep(delay)
+        answers, unopened = self._rooms_answer(result["rooms"], openers)
+        for workspace, cipher, whispers in unopened:
+            try:
+                request = self._http.build_request(
+                    "GET", "/agents", params={"workspace": workspace})
+                response = self._http.send(request)
+                _raise_for(response)
+                self._open_with_roster(whispers, cipher, response.json()["agents"])
+            except Exception:  # noqa: BLE001 -- unopened beats losing the answer
+                pass
+        return answers
+
     def _learn_peers_before_reading(self) -> None:
         """Read the roster once, so an arriving whisper can be opened at all.
 
@@ -2077,6 +2238,43 @@ class AsyncClient(_Base):
             params["since"] = since
         result = await self._call("GET", "/inbox", cipher=cipher, params=params)
         return self._open_whispers(result["messages"])
+
+    async def inbox_rooms(
+        self, rooms: Sequence[dict[str, Any]], *, wait: float = 0.0,
+        limit: int = 100, busy_retries: int = _ROOMS_BUSY_RETRIES,
+    ) -> list[dict[str, Any]]:
+        """See `Client.inbox_rooms`."""
+        wire, openers = self._rooms_request(rooms)
+        attempt = 0
+        while True:
+            try:
+                # Sealed and blinded per room above, and opened per room below.
+                result = await self._call(
+                    "POST", "/inbox/rooms", cipher=None,
+                    json={"rooms": wire, "wait": wait, "limit": limit})
+                break
+            except SwitchboardError as exc:
+                if exc.status in (404, 405):
+                    raise ManyRoomsUnsupported(
+                        "this hub cannot read several rooms in one call",
+                        status=exc.status, payload=exc.payload,
+                    ) from exc
+                delay = _rooms_busy_delay(exc, attempt, busy_retries)
+                if delay is None:
+                    raise
+                attempt += 1
+                await asyncio.sleep(delay)
+        answers, unopened = self._rooms_answer(result["rooms"], openers)
+        for workspace, cipher, whispers in unopened:
+            try:
+                request = self._http.build_request(
+                    "GET", "/agents", params={"workspace": workspace})
+                response = await self._http.send(request)
+                _raise_for(response)
+                self._open_with_roster(whispers, cipher, response.json()["agents"])
+            except Exception:  # noqa: BLE001 -- unopened beats losing the answer
+                pass
+        return answers
 
     async def history(self, channel: str, *, limit: int = 50,
                       workspace: str | None = None) -> list[dict[str, Any]]:
