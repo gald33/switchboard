@@ -13,6 +13,9 @@ and `docker-compose.yml` gives the hub container a memory limit, 3 GB unless
 `SWITCHBOARD_HUB_MEMORY` says otherwise. The limits are in [api.md](api.md).
 A hub no longer echoes the value or body of a write over 1 MiB; a 2.7.0
 client fills it back in, an older one gets none.
+Only a 2.7.0 client retries the `429` for a busy large upload.
+
+A hosted bridge refuses a JSON-RPC batch of more than 20 messages.
 
 New: `POST /inbox/rooms` long-polls many rooms in one call, as
 `Client.inbox_rooms`. A client talking to an older hub raises
