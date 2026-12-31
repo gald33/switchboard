@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import time
 from collections import deque
 from datetime import datetime, timezone
@@ -65,7 +64,7 @@ from .store import (
 #: more than once already.
 API_VERSION = __version__
 
-#: The largest request body the hub accepts, counted in bytes as received, so
+#: The largest `POST /messages` body the hub accepts, counted in bytes as received, so
 #: after sealing and JSON escaping. Non-ASCII text can grow more than fivefold
 #: on the way to the wire, and this leaves room for that on the largest tool
 #: call the bridge accepts.
@@ -73,6 +72,24 @@ MAX_BODY_BYTES = 32 * 1024 * 1024
 #: The same for a blackboard write, which is larger because a session handoff
 #: puts a whole compressed transcript on the board as one value.
 MAX_BOARD_BODY_BYTES = 64 * 1024 * 1024
+#: The same for every other route, none of which carries content. A body over
+#: this size is "large": it takes one of the turns below, and a write that large
+#: is not echoed back to whoever sent it.
+MAX_OTHER_BODY_BYTES = 1024 * 1024
+#: The most JSON values and containers one body may hold, counted by the `,`,
+#: `{` and `[` outside its strings. Byte limits alone do not say how much work a
+#: body is to parse; text, however long, counts as one value.
+MAX_BODY_VALUES = 1_000_000
+#: How many large bodies are handled at once, how long another waits for a turn,
+#: and when a caller turned away is told to come back.
+MAX_LARGE_BODIES = 2
+LARGE_BODY_WAIT_SECONDS = 15.0
+RETRY_AFTER_SECONDS = 5.0
+#: The slowest a request body may arrive, and how long it may make no progress
+#: at all. A rate rather than a total time, so a big upload on an ordinary
+#: connection is not cut off for being big.
+MIN_UPLOAD_BYTES_PER_SECOND = 32 * 1024
+UPLOAD_GRACE_SECONDS = 10.0
 
 
 def iso(ts: float | None) -> str | None:
@@ -256,60 +273,195 @@ def _expected_back(back_in: float | None, now: float) -> float | None:
 # --- request size -----------------------------------------------------------
 
 
-class _BodyLimit:
-    """Answer 413 to an over-large request body before any handler sees it.
+def _holds_more_values_than(body: bytes, limit: int) -> bool:
+    """Whether a JSON body has more than `limit` of `,`, `{` and `[` outside
+    its strings, found without parsing it."""
 
-    The bytes are counted as they arrive, because a chunked request declares no
-    length and a declared one is only a claim. A declared length already over
-    the limit is refused without reading anything.
+    def marks(data: bytes, start: int, end: int) -> int:
+        return sum(data.count(mark, start, end) for mark in (b",", b"{", b"["))
+
+    if marks(body, 0, len(body)) <= limit:
+        return False
+    # The parser also reads UTF-16 and UTF-32, where quotes cannot be matched
+    # byte by byte. Both put NUL bytes in a body and UTF-8 JSON never does.
+    if b"\0" in body:
+        return True
+    # With escaped backslashes and quotes gone, every quote opens or closes.
+    bare = body.replace(b"\\\\", b"").replace(b'\\"', b"")
+    # More strings than the marks between them could separate. Checked first,
+    # so the loop below is bounded.
+    if bare.count(b'"') > 4 * limit + 2:
+        return True
+    total = position = 0
+    while True:
+        opening = bare.find(b'"', position)
+        total += marks(bare, position, len(bare) if opening < 0 else opening)
+        if total > limit:
+            return True
+        closing = bare.find(b'"', opening + 1) if opening >= 0 else -1
+        if closing < 0:
+            return False
+        position = closing + 1
+
+
+def _too_large(detail: str, limit: int) -> JSONResponse:
+    return JSONResponse(
+        status_code=413,
+        content={"error": "too_large", "detail": detail, "limit": limit},
+    )
+
+
+def _busy(work_class: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={"error": "busy", "work_class": work_class,
+                 "retry_after": RETRY_AFTER_SECONDS},
+        headers={"Retry-After": str(int(RETRY_AFTER_SECONDS) or 1)},
+    )
+
+
+class _Pace:
+    """The time an upload has left before it counts as too slow.
+
+    Each byte moved earns time at the minimum rate, never more than the grace
+    ahead, so a fast start cannot be spent on stalling later.
     """
 
-    def __init__(self, app: Any) -> None:
+    def __init__(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._until = self._loop.time() + UPLOAD_GRACE_SECONDS
+
+    def moved(self, size: int) -> None:
+        self._until = min(
+            self._until + size / MIN_UPLOAD_BYTES_PER_SECOND,
+            self._loop.time() + UPLOAD_GRACE_SECONDS,
+        )
+
+    async def allow(self, step: Any) -> Any:
+        """Await `step`, or raise `asyncio.TimeoutError` when time runs out."""
+        return await asyncio.wait_for(step, self._until - self._loop.time())
+
+
+class _BodyLimit:
+    """Bound what a request body can cost before any handler sees it.
+
+    Its bytes, the values it holds, how slowly it may arrive, and how many large
+    ones are handled at once. Bytes are counted as they arrive, because a chunked
+    request declares no length and a declared one is only a claim. A declared
+    length already over the limit is refused without reading anything.
+    """
+
+    def __init__(self, app: Any, admits: Callable[[Any], bool]) -> None:
         self.app = app
+        self._admits = admits
+        self._slots = asyncio.Semaphore(MAX_LARGE_BODIES)
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        # `PUT /board` is the only PUT the hub serves. Told apart by method,
-        # which a path prefix added by a proxy does not change.
-        limit = MAX_BOARD_BODY_BYTES if scope["method"] == "PUT" else MAX_BODY_BYTES
-        refusal = JSONResponse(
-            status_code=413,
-            content={
-                "error": "too_large",
-                "detail": f"request body is over the {limit}-byte limit",
-                "limit": limit,
-            },
-        )
-        declared = dict(scope["headers"]).get(b"content-length", b"")
+        # Matched on the end of the path, which a proxy's prefix leaves alone.
+        method, path = scope["method"], scope["path"]
+        if method == "PUT" and path.endswith("/board"):
+            limit = MAX_BOARD_BODY_BYTES
+        elif method == "POST" and path.endswith("/messages"):
+            limit = MAX_BODY_BYTES
+        else:
+            limit = MAX_OTHER_BODY_BYTES
+        over = f"request body is over the {limit}-byte limit"
+        headers = dict(scope["headers"])
+        declared = headers.get(b"content-length", b"")
         if declared.isdigit() and int(declared) > limit:
-            await refusal(scope, receive, send)
+            await _too_large(over, limit)(scope, receive, send)
             return
+
+        holding = False
+
+        def release() -> None:
+            nonlocal holding
+            if holding:
+                holding = False
+                self._slots.release()
+
+        async def answer(message: Any) -> None:
+            # The turn ends when the work does, not when a slow reader has
+            # taken the whole response.
+            if message["type"] == "http.response.start":
+                release()
+            await send(message)
+
+        async def refuse(response: JSONResponse) -> None:
+            release()
+            await response(scope, receive, send)
+
+        pace = _Pace()
         # One buffer, not a list of messages: each message kept would cost far
         # more than its bytes when the chunks are small.
         body = bytearray()
         more = True
         interrupted: list[Any] = []
-        while more:
-            message = await receive()
-            if message["type"] != "http.request":
-                interrupted.append(message)
-                break
-            body += message.get("body", b"")
-            if len(body) > limit:
-                await refusal(scope, receive, send)
+        try:
+            while more:
+                try:
+                    message = await pace.allow(receive())
+                except asyncio.TimeoutError:
+                    await refuse(JSONResponse(
+                        status_code=408,
+                        content={"error": "timeout",
+                                 "detail": "request body arrived too slowly"},
+                    ))
+                    return
+                if message["type"] != "http.request":
+                    interrupted.append(message)
+                    break
+                chunk = message.get("body", b"")
+                body += chunk
+                pace.moved(len(chunk))
+                if len(body) > limit:
+                    await refuse(_too_large(over, limit))
+                    return
+                more = message.get("more_body", False)
+                # Taken once the bytes are here, never on a declared length, so
+                # a turn costs its holder an upload.
+                if not holding and len(body) > MAX_OTHER_BODY_BYTES:
+                    # The route checks this again. Asked here too so that a
+                    # caller it would turn away never holds a turn.
+                    if not self._admits(headers.get(b"authorization")):
+                        await refuse(JSONResponse(
+                            status_code=401,
+                            content={"detail": "invalid or missing bearer token"},
+                        ))
+                        return
+                    try:
+                        await asyncio.wait_for(
+                            self._slots.acquire(), LARGE_BODY_WAIT_SECONDS
+                        )
+                    except asyncio.TimeoutError:
+                        await refuse(_busy("large_body"))
+                        return
+                    holding = True
+                    scope["switchboard.large_body"] = True
+                    # Waiting for the turn was not the caller being slow.
+                    pace = _Pace()
+            whole = bytes(body)
+            del body
+            if _holds_more_values_than(whole, MAX_BODY_VALUES):
+                await refuse(_too_large(
+                    f"request body holds more than {MAX_BODY_VALUES} JSON values",
+                    MAX_BODY_VALUES,
+                ))
                 return
-            more = message.get("more_body", False)
-        pending = deque(
-            [{"type": "http.request", "body": bytes(body), "more_body": more}, *interrupted]
-        )
-        del body
+            pending = deque(
+                [{"type": "http.request", "body": whole, "more_body": more}, *interrupted]
+            )
+            del whole
 
-        async def replay() -> Any:
-            return pending.popleft() if pending else await receive()
+            async def replay() -> Any:
+                return pending.popleft() if pending else await receive()
 
-        await self.app(scope, replay, send)
+            await self.app(scope, replay, answer)
+        finally:
+            release()
 
 
 # --- app --------------------------------------------------------------------
@@ -364,18 +516,24 @@ def create_app(
         """The workspace this request is about, from where its handler reads it:
         the body for POST, PUT and PATCH, the query for everything else.
 
-        Reading the body here is safe: Starlette caches it on the Request, so
-        FastAPI's own parsing of the same request still sees it.
+        `request.json()` caches what it parses on the Request, so the body
+        FastAPI already parsed is not parsed, and held, a second time.
         """
         if request.method not in ("POST", "PUT", "PATCH"):
             return request.query_params.get("workspace")
         try:
-            payload = json.loads(await request.body())
+            payload = await request.json()
         except ValueError:
             return None
         if isinstance(payload, dict) and isinstance(payload.get("workspace"), str):
             return payload["workspace"]
         return None
+
+    def admits(authorization: str | None) -> bool:
+        token = None
+        if authorization and authorization.startswith("Bearer "):
+            token = authorization[len("Bearer "):]
+        return perimeter.admits(token)
 
     async def require_admission(
         authorization: str | None = Header(default=None)
@@ -394,10 +552,7 @@ def create_app(
         caller may *write* a room — is `require_writer` below, and it is
         enforced with nothing the hub stores.
         """
-        token = None
-        if authorization and authorization.startswith("Bearer "):
-            token = authorization[len("Bearer "):]
-        if not perimeter.admits(token):
+        if not admits(authorization):
             raise HTTPException(status_code=401, detail="invalid or missing bearer token")
 
     async def note_writer(request: Request) -> None:
@@ -503,7 +658,10 @@ def create_app(
 
     # Added first, so it sits innermost: a 413 still carries CORS headers, and
     # a request the hub is shedding is turned away without its body being read.
-    app.add_middleware(_BodyLimit)
+    app.add_middleware(
+        _BodyLimit,
+        admits=lambda header: admits(header.decode("latin-1") if header else None),
+    )
 
     if config.cors_origins:
         # Off unless asked for. A browser refuses a cross-origin read before
@@ -775,7 +933,7 @@ def create_app(
     # async, not sync: the write goes to a worker thread, but waking the
     # waiters touches asyncio futures and must happen on the loop thread.
     @app.post("/messages", dependencies=writes)
-    async def post_message(payload: PostIn) -> dict[str, Any]:
+    async def post_message(payload: PostIn, request: Request) -> dict[str, Any]:
         msg = await run_in_threadpool(
             store.post,
             workspace=payload.workspace,
@@ -788,7 +946,10 @@ def create_app(
             now=now_fn(),
         )
         notifier.notify(payload.workspace, payload.channel)
-        out: dict[str, Any] = {"message": dump_message(msg)}
+        echo = dump_message(msg)
+        if request.scope.get("switchboard.large_body"):
+            del echo["body"]
+        out: dict[str, Any] = {"message": echo}
         unread = _unread_dms(payload.workspace, payload.agent_id)
         if unread is not None:
             out["unread_dms"] = unread
@@ -990,7 +1151,7 @@ def create_app(
     # --- blackboard --------------------------------------------------------
 
     @app.put("/board", dependencies=writes)
-    def board_set(payload: BoardIn) -> dict[str, Any]:
+    def board_set(payload: BoardIn, request: Request) -> dict[str, Any]:
         now = now_fn()
         entry = store.board_set(
             workspace=payload.workspace,
@@ -1001,7 +1162,10 @@ def create_app(
             if_revision=payload.if_revision,
             now=now,
         )
-        return {"entry": dump_board(entry, now)}
+        echo = dump_board(entry, now)
+        if request.scope.get("switchboard.large_body"):
+            del echo["value"]
+        return {"entry": echo}
 
     @app.get("/board", dependencies=guard)
     def board_list(workspace: str = "default", prefix: str | None = None) -> dict[str, Any]:
